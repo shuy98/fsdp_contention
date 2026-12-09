@@ -1,11 +1,13 @@
-# 8 卡昇腾 950DT 基于 FSDPTurbo 的原生 FSDP2 模拟训练与通信竞争构造设计方案（v2）
+# 8 卡昇腾 950DT 基于 FSDPTurbo 的原生 FSDP2 模拟训练与通信竞争构造设计方案（v3.1）
 
-> **文档目的**：基于仓库内现有的 **`FSDPTurbo`** 框架，设计一版 8 卡 Ascend 950DT（96 GB HBM / 机内 FullMesh UB）上的简化 `Attn + MoE` 模拟训练与通信竞争构造方案，用于：
-> 1. 复用 `FSDPTurbo` 已就绪的 `FSDP2 / eFSDP / EP / CP (Ulysses & KV-AllGather) / Profiler` 基础设施，以最小工程代价构造贴近 **20T 外推单层 Shape** 的端到端前反向训练流；
-> 2. 结合对 `FSDPTurbo` 源码（`parallel_state.py`、`fully_shard_parallel.py`、`expert_fully_shard_parallel.py`、`ulysses_attention.py`）的深度审计，**规避现有配置中的 8 卡正交陷阱与 `eFSDP` 预取盲区**，在不写任何错峰代码的前提下稳定构造出 5 类通信冲突；
-> 3. 采集原生 FSDP2 基线 Profiling 数据，为下一步在 `FSDPTurbo` 中落地「硬件 Event 错峰门控调度」提供同框架、同口径的端到端对比基线。
+> **文档目的**：基于仓库内最新的 **`FSDPTurbo`（`official/main` 主干，已合入 DeepSeek-V4.1 原生 BSND/TND `KV-AllGather CP`、`SparseFlashMla`、`split_com_groups`、以及局部 EP-A2A 预取错峰能力 `prefetch_wait_a2a` / `backward_prefetch_on_moe_input`）**，设计一版 8 卡 Ascend 950DT（96 GB HBM / 机内 FullMesh UB）上的**双模型互补**模拟训练与通信竞争构造方案，用于：
+> 1. **双场景精准分工**：
+>    - **`DeepSeek-V4.1-Flash`（新增主力 · `KV-AllGather CP + 稀疏注意力`）**：复用 `fsdp_turbo/models/deepseek/deepseek_v41/` 原生 `BSND KV-AllGather CP` + 昇腾 950DT CANN 融合算子（`SparseFlashMla` + `QuantLightningIndexer / QuantSparseLightningIndexer` + `Compressor`），真实还原**稀疏短计算窗、`Source (3× AG) / Reuse (1× AG)` 异构层、以及长 `eFSDP AG` 拖尾撞入 `EP Dispatch`** 等生产级痛点；
+>    - **`Qwen3MoeForCausalLM`（专职 `Ulysses CP` 基线，已清理历史 KV-AG 并重跑）**：已清理历史 KV-AG 代码/输出并升级至主干原生 `_fsdp_turbo_flash_causal` + `dispatcher: all2all` + `split_com_groups: true`，在 8×950DT 完成 `Exp 1~3` 重跑取证，专职覆盖 **`Ulysses CP`（前反向双段 `All-to-All` + 原生 `is_causal=True` 下三角）** 竞争与错峰验证（因 DeepSeek-V4.1 原生仅支持 KV-AllGather、不支持 Ulysses）。
+> 2. 结合对最新 `FSDPTurbo` 源码的深度审计，规避 8 卡正交陷阱、同域串行、`transformers 5.x` SDPA 陷阱、以及 DeepSeek-V4.1 mHC 异构 dtype / Engram 显存 / 稀疏算子 ABI 约束，在不写任何错峰代码的前提下稳定构造核心通信冲突；
+> 3. **基于 `official/main` 已有 `EP-A2A/FSDP` 预取机制进行增量演进**：复用主干的 `get_layer_expert_units`、`disable_default_backward_prefetch`、`record_last_expert_a2a_event` 与 `is_backward_recompute`，补齐 **CP（`Ulysses` / `KV-AG`）锚点、反向 `ReduceScatter` 门控、前向 `eFSDP` 拆分、Recompute 阶段感知与通信平面分类**，同时兼容 `native` 与 `custom` 双后端。
 >
-> **状态**：v2 审阅稿（已结合 `FSDPTurbo` 源码审计重构，**暂未编写任何代码**，待审阅确认后进入实验配置与脚本实现）。
+> **状态**：v3.1（**Phase 1 `Qwen3Moe` Ulysses CP 已在最新主干重跑完成**，结果见 [8卡950DT_FSDP2基线冲突实测报告.md](8卡950DT_FSDP2基线冲突实测报告.md)；**Phase 1.5 `DeepSeek-V4.1-Flash` 稀疏 KV-AG 冲突基线方案已定稿待编码实测**；**Phase 2 错峰方案已更新为基于主干机制的增量开发架构，待确认后启动**）。
 
 ---
 
@@ -20,14 +22,17 @@
 | **CP / EP / eFSDP / FSDP2 适配成本** | **零重复造轮子**：框架已完整内置 `fully_shard_parallel`（native/custom FSDP2）、`expert_fully_shard_parallel`（eFSDP）、`expert_parallel`（`fused`/`eager`/`mc2`/`domino` Dispatcher + 内置 `fixed_router: true`）、`ulysses` & `kv_allgather` & `kcp` CP 包装与 `split_sequence_batch` / `apply_cp_loss_patches`，全靠 YAML 切换 | 需手写自定义 Autograd A2A/AG、EP 均衡路由与分片、eFSDP 梯度缩放因子、CP Loss 修正等大量胶水代码 |
 | **与后续「错峰代码」的衔接度** | **同框架零迁移成本**：最终错峰方案要落地到生产训练框架；`FSDPTurbo` 已有 `fine_grained_fully_shard`（`FSDPState` / `FSDPParamGroup` / `hook_module` / `global_comm_ctx`），现在用 `FSDPTurbo` 抓基线，后续加错峰可做 **100% 同口径 Apples-to-Apples 对比** | 独立脚本测完仍需重新迁移到 `FSDPTurbo` 再抓一次基线 |
 | **已有通信压测范式参考** | 仓内已有 `examples/deepseekv4/train_pro_comm.py`（Meta 初始化 → `FSDPTurbo` 包装 → `to_empty()` → 随机权重前反向 + `create_profiler`）与 `examples/qwen3_moe/`，可直接借鉴复用 | 无现成工程模板 |
-| **需要规避的框架级细节（已审出）** | 经源码审计发现 **3 个隐蔽坑点**（下文逐一拆解）：① `ParallelState` 默认轴序在 `ep=4, efsdp=2, cp=2` 下正交；② `expert_fully_shard_parallel.py` 未自动给 `eFSDP` 挂前向预取；③ `ulysses_attention.py` 会按 `S_global²` 构造显式因果 Mask | 需自行规避所有 PyTorch 2.10 + `torch_npu` 坑点 |
+| **需要规避的框架级细节（已审出并按最新 `official/main` 更新）** | 经源码与实机审计总结 **5 个隐蔽坑点及最新主干演进**：① `ParallelState` 默认轴序在 `ep=4, efsdp=2, cp=2` 下正交（需选用 `F1_CP8_Conflict`）；② 8 卡满域下 `fsdp=8` 与 `cp=8` 默认复用 `WORLD` 导致串行（**最新 `official/main` 已内置 `distributed.split_com_groups: true` 一键拆域**）；③ `ep_plan` 演进（**最新主干已将 `dispatcher: "fused"` 改为 `dispatcher: "all2all"` + `use_fused_ops: true`**，并新增 `enable_efsdp_prefetch` 控制反向预取，前向 `eFSDP` 预取与 `serial` 关闭隐式反向预取仍需实验脚本显式配链）；④ `Qwen3Moe` 走 `transformers 5.15` `sdpa_attention_forward` 存在 KV-AG 静默截断与禁 GQA（`comm_bench_sdpa` 已规避；**且 KV-AG 场景现升级由 `DeepSeek-V4.1` 原生 `SparseFlashMla` 承接**）；⑤ `ulysses_attention.py` 默认构造 `(B,1,S,S)` 显式 Mask 导致约 `20 GiB` 显存与 2× 降速（最新主干新增 `_fsdp_turbo_flash_causal` 标记，同时 `comm_bench_sdpa` 的 `pre-hook` 依然完全兼容） | 需自行规避所有 PyTorch 2.10 + `torch_npu` 坑点 |
 
-### 1.2 `FSDPTurbo` 内模型骨架选型：`Qwen3MoeForCausalLM` vs `DeepSeek-V4`
+### 1.2 双模型骨架选型分工：`DeepSeek-V4.1-Flash`（KV-AG + 稀疏）× `Qwen3Moe`（Ulysses）
 
-| 模型选项 | 优点 | 局限 / 风险 | 结论 |
+基于 `official/main` 最新代码审计，**推荐采用「双模型精准分工」而非单一模型硬套所有场景**：
+
+| 模型选项 | 核心职责与优势 | 局限 / 注意事项 | 结论 |
 | :--- | :--- | :--- | :--- |
-| **`Qwen3MoeForCausalLM`**（`transformers` 标准类，见 `examples/qwen3_moe/`） | 结构最纯净（标准 `GQA Attn + Sparse MoE`），**原生支持 `attn_implementation: sdpa`**（无 $O(S^2)$ 激活爆显存，轻松跑 `32K` 长文），同时原生兼容 `FSDPTurbo` 的 `ulysses` 与 `kv_allgather`（`type: full_attention`），无需修改任何模型代码，纯 JSON 即可缩放到 20T 单层宽度 | 无 Shared Experts（可选在二阶段按需子类化补充，当前 `Attn + Router` 走 `Dense FSDP=8` 已足以触发 `Dense vs EP/CP` 冲突） | ✅ **本轮模拟主推骨架** |
-| **`DeepseekV4ForCausalLM`**（见 `examples/deepseekv4/train_pro_comm.py`） | 内置 CSA2 / HCA 压缩注意力与 Shared Experts | 当前 `examples/deepseekv4/modeling_deepseek_v4.py` 走的是 **`eager_attention_forward`**（显式物化 `(B, H, S_q, S_k)` 矩阵，超过 `4K~8K` 即 OOM），且含 mHC / Sinkhorn 额外算子噪声；现有 `config_pro_comm_8p.yaml` 还踩中了 8 卡正交陷阱 | 作为**短序列补充对照**（仅需改 YAML 并行度即可复用） |
+| **`DeepSeek-V4.1-Flash`**<br>（`fsdp_turbo/models/deepseek/deepseek_v41/`） | **100% 真实还原生产稀疏长文 KV-AG 场景**：① 内置原生 `BSND KV-AllGather CP`（`set_context_parallel_group`）及 `packed-TND CP`；② 昇腾 950DT CANN 融合算子全家桶（`SparseFlashMla` + `QuantLightningIndexer / QuantSparseLightningIndexer` + `Compressor` + `mHC`），彻底消除稠密模拟“Attention 计算空窗偏长”的失真，真实压出**短稀疏窗口下 `eFSDP AG` 拖尾撞入 `EP Dispatch`**；③ 原生含 Shared Experts、`kv_source / index_source / Reuse` 异构层与 `Block Recompute` | 原生**不支持 Ulysses CP**（`configure_context_parallel` 显式拒绝 `ulysses > 1`）；模拟实验需设 `engram_storage_backend: null`、`vision_n_layers: 0` 剥离 183 GiB Engram 表与视觉塔，并在 `fsdp_plan` 保持 `output_dtype: null` / `cast_forward_inputs: false` 以保护 FP32 mHC 系数 | ✅ **KV-AllGather CP + 稀疏注意力主力骨架（Phase 1.5 新增）** |
+| **`Qwen3MoeForCausalLM`**<br>（`examples/comm_contention_8p/`，Phase 1 已完成） | **Ulysses CP 最纯净骨架**：标准 `GQA Attn + Sparse MoE`，配合示例侧 `comm_bench_sdpa` + `pre-hook` 跳过稠密 Mask，直走硬件 `is_causal=True` + `enable_gqa=True`，无多余算子噪声，已稳定复现反向 6 层 100% `eFSDP RS vs Ulysses Bwd A2A`（`1.7×~1.8×`）与 `Dense vs EP`（`1.88×`）冲突 | 其 `KV-AG` 模式走的是稠密 `4K×32K`（显式梯形 Mask），计算窗较真实稀疏层偏宽；后续仅保留作为**稠密对照参考** | ✅ **Ulysses CP 主力骨架（完整保留 Phase 1 代码与结果）** |
+| **`DeepseekV4ForCausalLM`**<br>（旧版 `examples/deepseekv4/`） | 早期简易建模脚本 | 走纯 PyTorch `eager_attention_forward`（超过 `8K` 即 OOM），已被 `deepseek_v41` 完全取代 | ❌ **弃用**（仅留历史提交） |
 
 ---
 
@@ -35,11 +40,13 @@
 
 ### 2.1 `FSDPTurbo` `ParallelState` 通信域划分审计（避开正交陷阱！）
 
-查看 `fsdp_turbo/distributed/parallel_state.py`（L70–L99），`FSDPTurbo` 通过 **3 次独立的 `init_device_mesh`** 建立 4 类通信域（**天然保证了 `fsdp`、`efsdp`、`ep`、`cp` 拥有各自独立的 HCCL ProcessGroup，不会发生同域隐式串行化**）：
+查看 `fsdp_turbo/distributed/parallel_state.py`（L70–L99），`FSDPTurbo` 通过 **3 次独立的 `init_device_mesh`** 建立 4 类通信域：
 
 1. **Dense 网格**：`('dp', 'fsdp', 'tp')`
 2. **专家网格**：`('edp', 'efsdp', 'ep')` —— **`ep` 在最内层（步长 1），`efsdp` 在外层（步长 = `ep`）**
 3. **上下文网格**：`('data', 'kvallgather', 'ulysses', 'ctp')` —— **`kvallgather / ulysses` 在最内层（步长 1）**
+
+> ⚠️ **实机 Trace 审计修正（`WORLD` 通信域复用陷阱与最新主干适配）**：PyTorch 的 `init_device_mesh` 在 1D mesh 覆盖全部 `world_size=8` 卡时，默认会复用全局 `dist.group.WORLD`，导致 `fsdp=8` 与 `cp=8` 同域串行。**最新 `official/main` 已在 `ParallelState` 中内置 `distributed.split_com_groups: true`（通过 `backend_override` 为每个 1D/扁平子域创建独立 HCCL 通信域）**；`examples/comm_contention_8p/` 已同步启用 `split_com_groups: true`（同时保留 `--dedicated-cp-group` 兼容兜底），实机 Profiler 已确认拆分为 **4 个完全独立的 HCCL 通信域**（`Dense FSDP` / `CP` / `eFSDP` / `EP`）。
 
 据此精确推演 8 卡（`world_size = 8, tp = 1, fsdp = 8`）下各配置的物理 UB 链路重叠情况（以 Rank 0 为例，共 7 条直连 UB 链路 `{1..7}`）：
 
@@ -102,22 +109,71 @@ flowchart TB
 | `num_experts` ($E$) / `E_local` | **`8` / `4`** | **`16` / `8`** | `EP=2` 下每卡本地专家权重 **`1.01 GB` (S2)** / **`2.01 GB` (S3)** |
 | `num_experts_per_tok` ($k$) | `2`（可选 `4`） | `2`（可选 `4`） | 配合 `fixed_router: true`，跨卡净流量稳定 `168 MB` (`~4.0 ms`) |
 | `vocab_size` | `32768` | `32768` | 缩小词表避免 Embed/LM Head 挤占 96 GB 显存，聚焦 6 层核心冲突 |
-| `attn_implementation` | **`sdpa`** | **`sdpa`** | 走 Ascend FlashAttention，杜绝 `eager` $O(S^2)$ 显存爆炸 |
+| `attn_implementation` | **`comm_bench_sdpa`** | **`comm_bench_sdpa`** | 基于 PyTorch `F.scaled_dot_product_attention(..., enable_gqa=True)` 的示例侧薄包装，修复 `transformers 5.15` KV-AG 截断与 `repeat_kv` 显存膨胀 |
 | `data.batch_size` ($B$) / `max_seq_length` ($S$) | **`2` / `32768`** | **`2` / `32768`** | `CP=8` 下每卡 `S_local = 4096`，每卡总 Token 数 = **`8192`** |
 
-### 3.2 `FSDPTurbo` CP 双模式对接与源码级注意点
+### 3.2 `FSDPTurbo` CP 双模式对接与源码/实机修正点
 
-在 YAML 的 `distributed.cp_plan` 中一键切换两种 CP 模式，复现 PPT 全部前反向 CP 形态：
+在 YAML 的 `distributed.cp_plan` 中一键切换两种 CP 模式，复现前反向 CP 形态；为规避 `transformers 5.15` 与 `ulysses_attention.py` 的两处实现坑点，同时保持 **零修改 `fsdp_turbo/` 核心**，示例侧通过 [attention_utils.py](file:///home/y00609984/code/FSDPTurbo/examples/comm_contention_8p/attention_utils.py) 注册 `comm_bench_sdpa` 作为 Patch 目标（`examples.comm_contention_8p.attention_utils.bench_sdpa_attention_forward`）：
 
 1. **Ulysses CP 模式（`ulysses_parallel_size: 8, kv_allgather_parallel_size: 1`）**：
-   - Patch 目标：`transformers.models.qwen3_moe.modeling_qwen3_moe.sdpa_attention_forward`（或 `transformers.integrations.sdpa_attention.sdpa_attention_forward`），`type: full_attention`。
    - 单层前向产生 `Q/K/V` A2A（`168 + 34 + 34 = 235 MB`）+ `Out` A2A（`168 MB`），反向对称产生 2 组 A2A。
-   - ⚠️ **源码审计提示（`ulysses_attention.py` L48–59 因果 Mask 显存）**：`FSDPTurbo` 现有 `ulysses_context_parallel_attention` 在 `attention_mask is None` 时会调用 `_full_causal_mask_from_local()` 构造 `(B, 1, S_global, S_global)` 的 BF16 显式掩码。在 `B=2, S_global=32768` 下该临时 Mask 占 `4.3 GB`（`B=1, S_global=32768` 为 `2.15 GB`），96 GB HBM 可容纳（算完 SDPA 即释放）；若开启 `recompute: false` 时显存紧张，可在实验脚本中确认或切换 `B=4, S_global=16384`（仅 `2.15 GB`）兜底。
+   - ⚠️ **源码与实机校验修正（`ulysses_attention.py` L48–59 显式 Mask 膨胀）**：实测 `ulysses_attention.py` 构造 `(B, 1, 32768, 32768)` BF16 Mask + out-of-place `masked_fill` 瞬时占用 `8 GiB`，且转 `bool` 后会被 SDPA **保存至反向**（`recompute=false` 下 6 层额外占用 `~20 GiB`），同时 950DT 上显式 Mask 使 SDPA 降速 ~2×（`42.3/69.3 ms` vs 原生 `is_causal=True` 的 `19.0/36.5 ms`）。基线脚本通过给 `layer.self_attn` 挂 pre-hook 局部注入 `is_causal=False`（避免泄漏进 `ForCausalLMLoss`）跳过该稠密 Mask，并在 `comm_bench_sdpa` 中走硬件 `is_causal=True`（同时保留 `--use-native-ulysses-mask` 供对照）。
 2. **KV-AllGather 模式（CSA2 Full 风格：`kv_allgather_parallel_size: 8, ulysses_parallel_size: 1`）**：
-   - Patch 目标同上，`type: full_attention`（由 `kv_allgather_attention.py` 包装，前向 `all_gather_tensor_autograd` 聚合 `K`、`V`，反向自动 `reduce_scatter_tensor` 规约 `dK`、`dV`）。
-   - 单层聚合后全局 `K + V` = `2 × (8 × 33.6 MB) = 537 MB`（净流量 `470 MB` @ `324 GB/s` → 单跑 **`~1.45 ms`**，**精准对齐 Round 1/2 S3 CSA2 基线 `1.45 ms`！**），且**无额外 $O(S^2)$ Mask 显存开销**。
-3. **EP 与 `fixed_router` 对接**：
-   - 直接在 YAML 设置 `ep_plan.dispatcher: fused` + **`ep_plan.fixed_router: true`**，复用 `FSDPTurbo` 内置的 `fixed_router_for_debug()`（轮询均衡分配 Token 到各专家），确保 8 卡负载均衡、零长尾抖动、稳定触发 `torch_npu` 融合 `grouped_matmul` 与 `all_to_all_single_autograd`。
+   - 前向 `all_gather_tensor_autograd` 聚合 `K`、`V`，反向自动 `reduce_scatter_tensor` 规约 `dK`、`dV`。
+   - ⚠️ **实机校验修正（`transformers 5.15` `sdpa_attention_forward` 静默截断）**：`transformers 5.15.0` 的 `sdpa_attention_forward` L75 在 `is_causal and attention_mask is None and kv_length > q_length` 时会把 `key/value` 静默切片回 `:q_length`（`32K → 4K`），且传入显式 Mask 时 `use_gqa_in_sdpa` 返回 `False` 强制执行 `repeat_kv`（单层暴涨 `~8 GiB`）。`comm_bench_sdpa` 通过缓存单份 `[1, 1, S_local, S_global]` 布尔因果掩码（全层共享仅 `128 MB`）+ `enable_gqa=True` 彻底规避上述两个问题。
+3. **EP、`fixed_router` 与 `meta` 初始化细节**：
+   - YAML 设置 `ep_plan.dispatcher: all2all` + `ep_plan.use_fused_ops: true`（已适配最新 `official/main` 校验）+ **`ep_plan.fixed_router: true`**，确保 8 卡负载均衡、稳定触发 `grouped_matmul` 与 `all_to_all_single_autograd`。
+   - 使用 `torch.device("meta")` + `FSDPTurbo` + `to_empty()` 构造大模型时，`Qwen3MoeRotaryEmbedding.inv_freq / original_inv_freq` 为非持久 buffer 不会被 `_init_weights` 重算，且 `DTensor` 权重需走 `.to_local()` 初始化；脚本已在 `_initialize_materialized_model()` 中显式处理。
+
+### 3.3 新增主力骨架：`DeepSeek-V4.1-Flash`（`KV-AllGather CP + 稀疏注意力 SparseFlashMla`）冲突构造方案
+
+> **为什么要新增 `DeepSeek-V4.1-Flash` 专职承接 `KV-AllGather CP`？**
+> Phase 1 的 `Qwen3Moe` 模拟在 `KV-AG` 模式下跑的是**稠密 `4K×32K`（且因显式梯形 Mask 无法跳过上三角，算满全矩阵）**，Attention 计算空窗明显长于真实稀疏模型，容易掩盖掉“稀疏短计算窗下 `eFSDP AG` 拖尾二次撞入 `EP Dispatch`”的真实风险。`official/main` 现已原生支持 `DeepSeek-V4.1` `BSND KV-AllGather CP` + `SparseFlashMla` + 融合 `LightningIndexer`，使我们可以 1:1 还原生产级稀疏 KV-AG 冲突场景。
+
+#### 3.3.1 6 层异构 `DeepSeek-V4.1-Flash` 模拟模型配置（对齐 950DT A5 融合算子 ABI）
+
+基于仓内官方 `examples/deepseek_v41/model_config/config_8p_A5.json` 裁切，**剥离 183 GiB Engram 表与 32 层 ViT 视觉塔**（`engram_layer_ids: []`, `vision_n_layers: 0`, `n_mtp_layers: 0`），用 **6 层**完整覆盖 DeepSeek-V4.1 全部真实层型，并与 `F1_CP8_Conflict`（`FSDP=8, KV-AG CP=8, EP=2, eFSDP=4, TP=1, split_com_groups=true`）无缝对接：
+
+| 配置字段 | `DS41_S2_1GB`（**主力档**） | `DS41_S3_2GB`（**高压拖尾档**） | 950DT CANN 算子 ABI 与并行整除校验 |
+| :--- | :---: | :---: | :--- |
+| `n_layers` | `6` | `6` | 覆盖全部 4 类真实层型（见下表） |
+| `dim` ($H$) | `5120` | `5120` | 1:1 对齐官方 `config_8p_A5.json`；整除 `FSDP=8` 与 `eFSDP=4` |
+| `n_heads` / `head_dim` | `64` / `512` | `64` / `512` | 满足 `SparseFlashMla` 硬性契约 `head_dim==512, 1<=n_heads<=128` |
+| `q_lora_rank` / `o_groups` / `o_lora_rank` | `1280` / `8` / `1024` | `1280` / `8` / `1024` | 对齐官方 `config_8p_A5.json` |
+| `window_size` / `index_topk` | `128` / `512` | `128` / `512` | 对齐 950DT `QuantLightningIndexer` AOT 固定 `index_topk=512` |
+| `index_n_heads` / `index_head_dim` | `32` / `128` | `32` / `128` | 满足 `QLI/QSLI` 硬性校验 `(32, 128)` |
+| `compress_ratios` | `[0, 2, 2, 1, 1, 1]` | `[0, 2, 2, 1, 1, 1]` | 覆盖滑窗-only (`0`)、2×压缩稀疏 (`2`)、非压缩稀疏 (`1`) |
+| `kv_source_layers` / `index_source_layers` | `[1, 3]` / `[1, 3, 5]` | `[1, 3]` / `[1, 3, 5]` | `candidate_source_layer: 3` (`candidate_topk_blocks=2048, block_size=8`) |
+| `moe_inter_dim` / `n_shared_experts` | `2304` / `1` | `2304` / `1` | 单专家 BF16 权重 `70.78 MB`；含 1 个 Shared Expert 走 `Dense FSDP=8` |
+| `n_routed_experts` / `E_local` | **`32` / `16`** | **`64` / `32`** | `EP=2` 下每卡本地路由专家 **`1.13 GB` (S2)** / **`2.26 GB` (S3)** |
+| `n_activated_experts` (`top_k`) | `6` | `6` | `fixed_router: true`，`EP=2` 跨卡净流量 **`251.7 MB` (`~6.0 ms`)** |
+| `engram_layer_ids` / `vision_n_layers` | `[]` / `0` | `[]` / `0` | 剥离 Engram 与 ViT，免 tokenizer，聚焦纯文本长文通信冲突 |
+| `vocab_size` | `32768`（或 `129280` + `chunk_loss`） | `32768` | 缩小词表或开 `memory.chunk_loss: true`，控制 Embed/Head 显存 |
+| `data.batch_size` / `max_seq_length` | `2` / `32768`（加测 `65536`） | `2` / `32768` | `S_local = 4096`（`64K` 为 `8192`），整除 `LCM(compress_ratios)=2` |
+
+#### 3.3.2 源码审计：`DeepSeek-V4.1` BSND CP 的真实逐层 `kv_allgather` 次数与算子流
+
+审阅 `official/main` 的 [context_parallel.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py#L207-L399) 与 [indexer.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/models/deepseek/deepseek_v41/indexer.py#L44-L47)（`owns_k = layer_id in kv_source_layers`），6 层中每层在进入 `SparseFlashMla` 前触发的 `kv_allgather` 次数与通信体量如下（按 `B=2, S_global=32768, CP=8`；若升至 `65536` 全部翻倍）：
+
+| 层号 | 层角色 | `compress_ratio` | 前向 `kv_allgather` 序列（在 `SparseFlashMla` 之前） | 单层 KV-AG 次数 / 全量体积 (`32K` / `64K`) | 注意力计算特点 |
+| :---: | :--- | :---: | :--- | :---: | :--- |
+| **L0** | 滑窗层（Sliding-only） | `0` | `raw kv` (`[B,S,512]`) | **1 次** (`64` / `128 MiB`) | 仅 `window_size=128`（极短计算窗！） |
+| **L1** | 2× 压缩 Full Source 层 | `2` | `raw kv` → `index_k` (`[B,S/2,128]`) → `compress_kv` (`[B,S/2,512]`) | **3 次** (`104` / `208 MiB`) | `Compressor` + `QLI` + `SparseFlashMla` |
+| **L2** | 2× 压缩 Full Reuse 层 | `2` | `raw kv`（复用 L1 `compress_kv` & `topk_idxs`） | **1 次** (`64` / `128 MiB`) | 无 Indexer，仅 `SparseFlashMla`（极短计算窗！） |
+| **L3** | 1× 非压缩 Candidate Source 层 | `1` | `raw kv` → `index_k` (`[B,S,128]`) → `compress_kv` (`[B,S,512]`) | **3 次** (`144` / `288 MiB`) | `QLI (candidate gen)` + `SparseFlashMla` |
+| **L4** | 1× 非压缩 Full Reuse 层 | `1` | `raw kv`（复用 L3 `compress_kv` & `topk_idxs`） | **1 次** (`64` / `128 MiB`) | 无 Indexer，仅 `SparseFlashMla`（极短计算窗！） |
+| **L5** | KV Reuse + Candidate Consumer 层 | `1` | `raw kv`（`owns_k=False`，复用 L3 `index_k / compress_kv / candidates`） | **1 次** (`64` / `128 MiB`) | `QSLI (candidate consumer)` + `SparseFlashMla` |
+
+> **关键发现（修正 v2.1 认知！）**：在 `DeepSeek-V4.1` BSND CP 中，**即便是 Reuse 层也并非 0 次 KV-AG**——每层都需要为自己的滑窗 `raw kv` 执行 **1 次 `kv_allgather`**（`context_parallel.py` L340），而 KV Source 层则会在 `SparseFlashMla` 之前串行触发 **3 次 `kv_allgather`**（`raw kv → index_k → compress_kv`）。同时，由于 `SparseFlashMla` 只算 `128 + 512` 个稀疏位置（复杂度 $O(S)$ 而非 $O(S^2)$），**L0 / L2 / L4 等无 Indexer 的层计算窗口极短，极易在 `S2 (1.13GB, ~6.1ms)` / `S3 (2.26GB, ~12.2ms)` 下把 `eFSDP AG` 尾巴拖进本层的 `EP Dispatch`（`~6.0 ms`）**，完美复现生产级稀疏长文二次冲突！
+
+#### 3.3.3 `DeepSeek-V4.1` 模拟脚本对接的 5 条硬性约束（避免踩坑）
+
+1. **原生 CP 禁配 `kv_allgather_function_patches`**：`DeepseekV41ForCausalLMAdapter` 已实现 `set_context_parallel_group(cp_group)`，`cp_plan.kv_allgather_function_patches` **必须置空 `[]`**，否则 `kv_allgather_context_parallel.py` 会直接报错；且 `ulysses_parallel_size` 与 `tensor_parallel_size` 必须为 `1`。
+2. **`fsdp_plan` 必须保活异构 FP32 mHC 系数**：必须设置 **`output_dtype: null`** 与 **`cast_forward_inputs: false`**；FSDP 模块路径为 `model.embed`、`model.layers.{*}`、`model.head`，EP 与 eFSDP 路径为 **`model.layers.{*}.ffn.experts`**（区别于 Qwen3Moe 的 `mlp.experts`）。
+3. **BSND CP 输入契约**：`prepare_cp_inputs` 要求每卡传入本地分片 `input_ids: [B, S_local]`、全局连续 `position_ids: [B, S_local]`，但 **`labels` 必须保持完整未移位的 `[B, S_global]`**（不能按 Qwen3Moe 那样切分 `labels`）。
+4. **CANN 算子后端选择**：默认开启 `ops.sparse_flash_mla: ascendc`、`ops.compressor: ascendc`、`ops.quant_lightning_indexer_v2: ascendc`、`ops.quant_sparse_lightning_indexer: ascendc`、`ops.rope: ascendc`、`ops.inplace_rope: triton`、`ops.partial_rope: triton`；若容器内 CANN 算子包的 `mhc_pre_sinkhorn_premix: ascendc` 暂不支持 `dim=5120`，自动回退为 `mhc_pre_sinkhorn_premix: eager` / `mhc_post: eager`（与官方文档 BSND CP 示例一致）。
+5. **模型构造与初始化**：直接复用 `fsdp_turbo.models.deepseek.deepseek_v41.adapter` 提供的 `build_deepseek_v41_model(..., tokenizer=None, engram_storage_backend=None)` → `prepare_deepseek_v41_model_for_fsdp(...)` → `FSDPTurbo(config, model)` → `initialize_deepseek_v41_model(model.model)`；开启 `recompute: true` 时按官方要求配置 `recompute_plan: {apply_modules: ["model.layers.{*}"], flatten_inputs: true, early_stop: false}`。
 
 ---
 
@@ -138,6 +194,22 @@ flowchart TB
 
 > 建议遵循 `examples/deepseekv4/train_pro_comm.py` 的轻量设计，通过 `--enable-optimizer` 开关支持「纯前反向通信 Profiling（无优化器，显存更宽裕、单步更纯粹）」与「含 AdamW 完整训练步」一键切换。
 
+#### 4.1.1 新增 `DeepSeek-V4.1-Flash` 单卡 HBM 峰值预算与通信/计算配比（`L=6, B=2, S=32K/64K, CP=8, EP=2, eFSDP=4, FSDP=8`）
+
+- **单卡峰值 HBM 估算**（`engram_layer_ids=[]`, `vision_n_layers=0`, `vocab_size=32768`）：
+  - Dense 静态参数（`~168M/层 × 6L + Embed/Head ~336M ≈ 1.34B`，`FSDP=8`）：无优化器 `0.34 GB` / 含 AdamW `2.68 GB`；
+  - MoE 静态参数（`eFSDP=4`，`S2: 1.13 GB/层 × 6L`, `S3: 2.26 GB/层 × 6L`）：无优化器 `1.70 / 3.40 GB` / 含 AdamW `13.6 / 27.2 GB`；
+  - 未切分权重双缓冲 + 反向梯度缓冲：`S2: ~6.0 GB` / `S3: ~10.5 GB`；
+  - 稀疏注意力激活值（`SparseFlashMla` 线性显存，无稠密 $S^2$ 矩阵，含 6 层共享 `compress_kv` / `raw_kv` / `mHC`）：`32K` 不开重算 `~16~20 GB`（`64K` 配合 `Block Recompute` 压回 `~12 GB`）；
+  - CANN / HCCL / 4 独立通信域缓冲：`~8~10 GB`；
+  - **单卡合计峰值**：**`S2` 约 `32~36 GB`（含 AdamW `~48 GB`）**、**`S3` 约 `38~42 GB`（含 AdamW `~66 GB`）**，均安全低于 96 GB 红线！
+- **关键通信 vs 稀疏计算配比（为什么比 Qwen3Moe 更逼真）**：
+  - `Dense FSDP AG (FSDP=8)`：`~294 MB` 跨卡净流量 → 无冲突 **`~1.0 ms`**；
+  - `eFSDP AG (eFSDP=4)`：`S2: 849 MB (~6.1 ms)` / `S3: 1.70 GB (~12.2 ms)`；
+  - `KV-AllGather (CP=8)`：Reuse/Sliding 层 1 次 `~56 MB (~0.25 ms)`；Source 层 3 次串联 `~91~126 MB (~0.6~0.9 ms)`（`64K` 翻倍至 `~1.2~1.8 ms`）；
+  - `EP Dispatch / Combine A2A (EP=2, top_k=6)`：`251.7 MB` 跨卡净流量 → 无冲突 **`~6.0 ms` × 2**；
+  - **`SparseFlashMla` 前向计算窗**：仅计算 `window_size=128 + index_topk=512` 稀疏块，在 L0/L2/L4 等无 Indexer 层计算窗显著短于 `eFSDP AG (S2/S3)`，能**真实观测并压测「短稀疏窗下 `eFSDP AG` 拖尾二次撞进 `EP Dispatch`」的极限边界**！
+
 ### 4.2 计算空窗 vs 通信时长配比（基于 Round 1/2 950DT 实测带宽）
 
 | 阶段 / 通信算子 | 通信域 / Stream | 单卡净流量 / 计算量 | 预期无冲突单跑耗时 | 预期并发冲突后耗时 |
@@ -155,33 +227,40 @@ flowchart TB
 
 ## 5. 关键源码审计：`FSDPTurbo` 原生 FSDP2 预取行为与冲突构造要点
 
-### 5.1 必须注意的 `FSDPTurbo` 预取现状（审计发现！）
+### 5.1 必须注意的 `FSDPTurbo` 预取现状（Rebase `official/main` 源码审计）
 
-阅读 `fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py` 与 `fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py` 发现一个极其关键的现状行为：
+阅读最新 `official/main` 的 [expert_fully_shard_parallel.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py)、[fully_shard_parallel.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py) 与 [fine_grained_fully_shard/](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/distributed/fine_grained_fully_shard/state.py)，当前主干预取与避让现状分为三层：
 
-- **现状 1（`fsdp_implementation: native` 模式）**：
-  - `fully_shard_parallel_modules()` 仅对 `fsdp_plan.apply_modules`（如 `model.layers.{*}`）调用 `set_modules_to_forward/backward_prefetch`；
-  - `expert_fully_shard_modules()` **并未对 `mlp.experts`（`eFSDP`）配置前向预取**！
-  - 这意味着如果完全按默认 YAML 跑 `native` 模式：
-    - **前向**：只有 `Dense FSDP AG (Layer L+1)` 会提前预取并与 `CP_L / EP_L` 碰撞；而体积最大的 **`eFSDP AG (Layer L experts)` 会在进入 `mlp.experts` 时才同步触发，不会与前向 `CP_L` 重叠**！
-    - **反向**：`mlp.experts` 的 `post_backward` 会自动异步发射 `eFSDP RS`，且 PyTorch 原生 FSDP2 反向隐式预取会按 `post_forward_order` 逆序预取，因此反向碰撞会自动发生。
-- **现状 2（`fsdp_implementation: custom` + `hook_modules: [model.layers.{*}]` 模式）**：
-  - `FSDPTurbo` 自研的 `fine_grained_fully_shard` 支持通过 `hook_modules` 把 `eFSDP` 的 pre-forward Hook 挂到外层 `model.layers.{L}` 上，并分配独立 `comm_ctx_index` 流，使得 `eFSDP AG` 在**进入 `Layer L` 的瞬间即与 `Dense FSDP AG` 同步并发启动**，天然直接撞上 `Layer L` 内部的 `CP_L`！
+- **主干现状 1（统一前向预取链 + 隐式反向预取禁闭器）**：
+  - `fully_shard_parallel.py` 新增 `get_layer_expert_units()` 与 `set_modules_to_prefetch()`（L134–181, L266–325）：当 `num_to_forward_prefetch > 0` 时，由外层 `layer[L]` 统一预取 `[本层 eFSDP experts, layer[L+1], layer[L+1].experts]`（补齐了旧版 `expert_fully_shard_modules()` 未配置前向预取的缺口）；
+  - `fully_shard_parallel/prefetch.py` 的 `disable_default_backward_prefetch()` 已在 `num_to_backward_prefetch == 0` 时通过实例级覆写 `param_group.pre_backward` 强制传入 `default_prefetch=False`，彻底解决了 PyTorch 原生空列表仍触发隐式反向预取的陷阱。
+- **主干现状 2（已合入针对 `EP A2A` 的局部错峰开关，默认均关闭 `False`）**：
+  - **`prefetch_wait_a2a: true`**：在 `dispatcher.py / dispatcher_mc2.py / domino_dispatcher.py` 的 `alltoall_combine` 出口通过 `record_last_expert_a2a_event()` 打点，并在下一层 `layer[L]` 入口挂 `forward_pre_hook`（`wait_last_expert_a2a_before_prefetch()`）令 `all_gather_stream.wait_event(a2a_event)`，避免本层前向预取 `AG` 撞进**上一层尚未跑完的 `EP Combine`**；
+  - **`backward_prefetch_on_moe_input: true`（强制要求 `fsdp_implementation: "native"`）**：通过自预取 `[layer]` 屏蔽默认反向预取，改为在 MoE Block 前向输入 Tensor 上注册梯度 Hook（`_register_backward_prefetch_on_moe_input()`），将 `L-1` 的 `[experts, dense]` 反向 `AG` 推迟到**本层 `EP_L Dispatch Bwd A2A` 完成之后**再发射；
+  - **已确认缺口**：上述两个开关仅覆盖了「无 CP、仅管 `AG`」的 EP 单点错峰——① **完全不感知 CP（`Ulysses` / `KV-AG`）**：前向 `AG` 仍撞 `KV-AG / Ulysses QKV`，反向 `AG` 推迟到 `EP Dispatch Bwd` 后反而可能撞入 `Ulysses Bwd` / `Recompute KV-AG`；② **完全不管控反向 `ReduceScatter`**：实测 6 层 100% 命中的 `eFSDP RS vs Ulysses dOut A2A`（`1.70×~2.85×`）与 `Dense RS vs EP Combine Bwd`（`~1.85×`）依然存在；③ **未管前向 `eFSDP AG` 拖尾撞本层 `EP Dispatch`**，也无 Recompute 阶段感知与共享 UB / 隔离 RoCE 平面识别。
+- **主干现状 3（`fsdp_implementation: custom` + `hook_modules`）**：
+  - `fine_grained_fully_shard`（`custom` 模式）的职责是**通过 `hook_modules` 将子模块钩子上提到外层 `model.layers.{L}`**，并给同层不同 FSDP 单元分配独立 `comm_ctx_index`（`all_gather_state / reduce_scatter_state` 仅跨不同 `hook_module` 相互 `wait_event`，物理 `all_gather_stream / reduce_scatter_stream` 仍由 `copy_fsdp_comm_ctx` 共享），主要服务于嵌套 FSDP 与 Recompute 生命周期，**本身不包含任何 CP/EP 通信错峰逻辑**。
 
-### 5.2 本轮基线实验的原生预取配置方案（无任何错峰代码）
+> **基线脚本设计说明**：为了保持与 PyTorch 原生 FSDP2 行为严格可控及与 `P0_Serial_Ref` 口径对齐，Phase 1/1.5 基线压测脚本显式配置了零错峰预取链（默认不开启 `prefetch_wait_a2a` 与 `backward_prefetch_on_moe_input`），以忠实复现原生冲突；Phase 2 则直接在主干已有基础设施上做**增量演进**。
 
-为了同时看清「**PyTorch 原生 FSDP2 标准 1 层预取**」与「**`FSDPTurbo` 现网 `custom` `hook_modules` 形态**」下的完整 5 类竞争，设计两种零错峰配置（均无需改 `fsdp_turbo/` 核心库）：
+### 5.2 本轮基线实验的原生预取配置方案（无任何错峰代码 · 已按实测修正）
+
+为了同时看清「**PyTorch 原生 FSDP2 标准 1 层预取**」与「**`FSDPTurbo` 现网 `custom` `hook_modules` 形态**」下的竞争，设计零错峰配置（均无需改 `fsdp_turbo/` 核心库）：
 
 1. **基线形态 A（主力 · 原生 FSDP2 显式 1 步全链路预取，`fsdp_implementation: native`）**：
    - YAML 配置 `fsdp_plan.apply_modules` 包装 `model.layers.{*}`（`reshard_after_forward: true`），`ep_plan.apply_efsdp_modules` 包装 `model.layers.{*}.mlp.experts`。
-   - 在实验启动脚本完成 `model = FSDPTurbo(config, model)` 后，仅调用 PyTorch 原生 API `set_modules_to_forward_prefetch` / `set_modules_to_backward_prefetch`，将 `eFSDP` 模块也纳入标准 1 步执行链：
-     - **前向原生 1 步链**：`layer[L]`（Dense FSDP）──► 预取 `[layer[L].mlp.experts]`（eFSDP）；`layer[L].mlp.experts` ──► 预取 `[layer[L+1]]`（Dense FSDP）。
-       - **效果**：进入 `layer[L]`（执行 `QKV → CP_L`）时，后台 `eFSDP AG (1GB/2GB)` 正在跑 3 条 UB 链路 → **前向正面撞死 `CP_L`（`F1 / E1`）**；进入 `mlp.experts` 附近（执行 `EP_L`）时，后台 `Dense FSDP AG (8卡)` 正在跑 → **前向撞上 `EP_L`（`F2`）**！
-     - **反向原生 1 步链**：`layer[L].mlp.experts` ──► 预取 `[layer[L]]`（`Dense FSDP AG` 撞 `EP_L Combine Bwd`）；`layer[L]` ──► 预取 `[layer[L-1].mlp.experts]`（`eFSDP AG` 撞 `CP_L Bwd`）；同时 `post_backward` 自动发射的 **`eFSDP RS` + `Dense RS`** 与 **`EP_L Dispatch Bwd` / `CP_L Bwd`** 形成 `B1 / B2` 碰撞！
-2. **基线形态 B（补充对照 · `FSDPTurbo` 原生 `custom` + `hook_modules`）**：
-   - 纯 YAML 切换 `fsdp_implementation: custom`、`hook_modules: ["model.layers.{*}"]`，直接观测 `FSDPTurbo` 现网细粒度多流策略下的真实竞争现状。
-3. **无冲突标定对照（`P0_Serial_Ref`）**：
-   - 关闭前后向预取（`num_to_forward_prefetch: 0, num_to_backward_prefetch: 0`，不挂 `eFSDP` 预取链），用于精确读取 `CP`、`EP`、`FSDP` 在无重叠时的硬件单跑基准耗时。
+   - 在实验启动脚本完成 `model = FSDPTurbo(config, model)` 后，调用 PyTorch 原生 API `set_modules_to_forward_prefetch` / `set_modules_to_backward_prefetch` 将 `eFSDP` 纳入完整 1 步链：
+     - **前向原生 1 步链**：`embed_tokens -> [layer[0]]`；`layer[L]`（Dense FSDP）──► `[layer[L].mlp.experts]`（eFSDP）；`layer[L].mlp.experts` ──► `[layer[L+1]]`（Dense FSDP，末层预取 `lm_head`）。
+       - **实测效果**：前向 `Dense FSDP AG (L+1)` 与 `KV-AG (L)` 硬件正面碰撞（`3.3×~4.5×`）；`eFSDP AG (L)` 与上一层 `MoE/EP` 并发膨胀（`1.9×~2.3×`），且在 `S3 (2GB)` 档位拖尾二次撞进 `KV-AG`（`2.2×`）。
+     - **反向原生 1 步链（按真实 `_post_forward` 逆序修正！）**：
+       - 由于外层 `layer[L]` 嵌套包裹内层 `layer[L].mlp.experts`，`_post_forward` 顺序为先 `experts` 后 `layer`，因此反向 `_pre_backward` **先触发 `layer[L]`、后触发 `layer[L].mlp.experts`**。
+       - 正确反向预取链为：`lm_head -> [layer[N-1], layer[N-1].mlp.experts]`；`layer[L].mlp.experts -> [layer[L-1], layer[L-1].mlp.experts]`（`L=0` 预取 `embed_tokens`）；同时对外层 `layer[L]` 设置自预取 `[layer[L]]` 以关闭 PyTorch 默认隐式反向预取。
+       - **实测效果**：反向 `Dense RS + Dense AG` 在全部 6 层 100% 稳态撞死 `EP Combine Bwd`（`1.75×~1.88×`）；Ulysses 模式下 `eFSDP RS` 在全部 6 层 100% 稳态撞上 `Ulysses Out Grad A2A`（`1.7×~1.8×`）。
+2. **基线形态 B（可选对照 · `FSDPTurbo` `custom` + `hook_modules`）**：
+   - `fsdp_implementation: custom`、`hook_modules: ["model.layers.{*}"]`，并配齐 `layer[L] -> [layer[L+1], layer[L+1].mlp.experts]` 前向预取与同上反向预取链。
+3. **无冲突标定对照（`P0_Serial_Ref` · 修正 PyTorch 隐式反向预取陷阱）**：
+   - PyTorch 2.10 `FSDPState._pre_backward` 中 `default_prefetch = len(self._states_to_backward_prefetch) == 0`，仅配 `num_to_backward_prefetch: 0` **并不会关闭反向隐式预取**。
+   - 基线 `serial` 模式对全部 FSDP 模块显式调用 `set_modules_to_forward_prefetch([])` 与 `set_modules_to_backward_prefetch([mod])`（自预取令 `default_prefetch=False` 且自身已 unshard 为 No-Op），真正关闭前/反向 AG 预取以标定单跑基准。
 
 ---
 
@@ -191,24 +270,40 @@ flowchart TB
 
 严格遵守 `FSDPTurbo/AGENTS.md` 与 `fsdp-turbo-dev-guide` 全部 17 条规则：
 - **零侵入 `fsdp_turbo/` 核心代码**：本轮基线实验全部收口在独立示例目录 **`FSDPTurbo/examples/comm_contention_8p/`** 下（作为 `examples/` 使用方，不触碰 `fsdp_turbo/` 内部模块、不在 `models/` 下放 JSON、不散落 `torch.npu.*` / `print`）；
-- **规划文件清单（待审阅通过后再创建）**：
-  - `model_config_20t_s2.json` / `model_config_20t_s3.json`：20T 缩放 `Qwen3Moe` 模型参数（`S2_1GB` / `S3_2GB`）；
-  - `config_8p_ulysses_s2.yaml` / `config_8p_kvag_s2.yaml` / `config_8p_kvag_s3.yaml`：`FSDPTurbo` 分布式、EP、CP 与 Profiler 配置；
-  - `train_contention_bench.py`：复用 `FSDPTurbo`、`split_sequence_batch`、`create_profiler`、`torch.accelerator`、`print_rank` 的 8 卡模拟训练与打点入口；
-  - `run_contention_8p.sh`：一键运行 4 组基线实验并导出 Trace 与汇总日志。
+- **已落位与规划文件清单（均收口在 `FSDPTurbo/examples/comm_contention_8p/`）**：
+  - **Phase 1（`Qwen3Moe` · 专职 `Ulysses CP` 基线，已清理历史 KV-AG 并适配 `official/main` 重跑完成）**：
+    - `__init__.py` / `attention_utils.py`：注册 `comm_bench_sdpa` 并设置 `_fsdp_turbo_flash_causal = True`，直走主干 `ulysses_attention.py` 原生 `is_causal=True` 路径；
+    - `model_config_20t_s2.json` / `model_config_20t_s3.json`：20T 缩放 `Qwen3Moe` 参数；
+    - `config_8p_ulysses_s2.yaml` / `config_8p_ulysses_s3.yaml`（已升级 `dispatcher: "all2all"`, `use_fused_ops: true`, `split_com_groups: true`）；
+    - `train_contention_bench.py` / `run_contention_8p.sh`；
+  - **Phase 1.5（`DeepSeek-V4.1-Flash` · 新增主力 `KV-AllGather CP + 稀疏注意力 SparseFlashMla`，待确认后落位）**：
+    - `model_config_dsv41_s2.json` / `model_config_dsv41_s3.json`：6 层异构 `DeepSeek-V4.1-Flash` 参数（`S2: 32 专家 / 1.13GB`，`S3: 64 专家 / 2.26GB`，关闭 Engram 与 ViT）；
+    - `config_8p_dsv41_kvag_s2.yaml` / `config_8p_dsv41_kvag_s3.yaml`：原生 BSND `KV-AllGather CP=8` + `split_com_groups: true` + `ops.sparse_flash_mla: ascendc` + `QLI/QSLI` 配置；
+    - `train_dsv41_contention_bench.py` / `run_dsv41_contention_8p.sh`：基于 `build_deepseek_v41_model` + `prepare_deepseek_v41_model_for_fsdp` + `initialize_deepseek_v41_model` 的合成长文前反向压测脚本，支持 `serial / native_1step / custom_hook` 预取链与 `--recompute true/false`、`--seq-len 32768/65536` 一键切换。
 
 ### 6.2 Profiling 采集与首批实验矩阵
 
-- **环境变量**：`HCCL_BLOCKING_WAIT=0`、`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`、`TASK_QUEUE_ENABLE=1`。
+- **必备环境变量与容器注意点**：
+  - `HCCL_NPU_SOCKET_PORT_RANGE="auto"`（多并发 HCCL 通信域必配）、`TORCH_HCCL_BLOCKING_WAIT=0`、`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`、`TASK_QUEUE_ENABLE=1`；
+  - 容器 `ys_debug_fsdp` 内需前置 `PYTHONPATH=/home/y00609984/code/FSDPTurbo`（避免命中镜像内旧版 `/FSDPTurbo`），且无 CLOS 交换机环境需使用适配直连的 `/etc/hccl_rootinfo.json`；
+  - PyTorch 2.10 NPU 上显存统计调用 `torch.get_device_module(device)`（或 `torch_npu.npu`），避免 `torch.accelerator.reset_peak_memory_stats()` 的 `DeviceAllocator` 报错。
 - **Profiler 配置**：直接复用 `fsdp_turbo/training/profiler.py` 的 `create_profiler`（自动开启 `ProfilerLevel.Level1` + `PipeUtilization`），Schedule 设为 `wait_steps=2, warmup_steps=2, active_steps=2`（总计 6 Steps，取 Step 4~5 稳态 Trace），开启 `record_shapes: true`、`profile_memory: true`。
-- **首批 4 组核心实验（总运行时间 `< 10` 分钟）**：
+- **Phase 1 实验矩阵（`Qwen3Moe` · 专职 `Ulysses CP` 主基线，已清理历史 KV-AG 并在最新主干重跑完成）**：
 
-| 实验编号 | FSDP2 / 预取配置 | 并行拓扑 | CP 模式 | 规模档位 | 观测目标 |
+| 实验编号 | 模型与 FSDP2 预取配置 | 并行拓扑 | CP 模式 | 规模档位 | 观测目标与状态 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Exp 1** | `P0_Serial_Ref`（关预取） | `F1_CP8_Conflict` | `kv_allgather` | `S2_1GB` | 标定 `KV-AG / EP / eFSDP / Dense FSDP` 无冲突单跑基线 |
-| **Exp 2** | `native` 1 步全链路预取（无错峰） | `F1_CP8_Conflict` | `kv_allgather` | `S2_1GB` | 观测前反向 `F1 (AG vs KV-AG)`、`F2/B2 (FSDP vs EP)`、`B1 (RS vs dKV-RS)` 冲突倍率 |
-| **Exp 3** | `native` 1 步全链路预取（无错峰） | `F1_CP8_Conflict` | `ulysses` | `S2_1GB` | 观测前反向 `E1 (eFSDP AG vs Ulysses A2A)` 与 `B2 (RS vs A2A)` 冲突与总带宽损失 |
-| **Exp 4** | `native` 1 步预取（可选加测 `custom`） | `F1_CP8_Conflict` | `kv_allgather` | `S3_2GB` | 验证 `2 GB` MoE 在 96 GB 内安全运行，观测长 AG/RS 拖尾二次碰撞 |
+| **Exp 1** | `Qwen3Moe` · `P0_Serial_Ref` | `F1_CP8_Conflict` | `ulysses` (`CP=8`) | `S2_1GB` | ✅ 已重跑完成：标定无冲突单算子基准（`Ulysses 140MB = 0.53 ms`, `EP = 3.53 ms`, `Dense AG = 1.48 ms`, `eFSDP AG S2 = 5.52 ms`） |
+| **Exp 2** ⭐ | **`Qwen3Moe` · `native_1step`** | `F1_CP8_Conflict` | **`ulysses` (`CP=8`)** | `S2_1GB` | ✅ **已重跑完成（主力 S2 基线）**：反向 6 层 100% 命中 `eFSDP RS vs Ulysses dOut A2A`（`1.70×~2.19×`）与 `Dense vs EP Combine Bwd`（`1.80×~1.89×`） |
+| **Exp 3** ⭐ | **`Qwen3Moe` · `native_1step`** | `F1_CP8_Conflict` | **`ulysses` (`CP=8`)** | `S3_2GB` | ✅ **已重跑完成（高压 S3 基线）**：峰值显存 `27.70 / 34.55 GiB`；反向 `Ulysses dOut A2A` 膨胀至 `2.49×~2.85×`，前向 `eFSDP AG` 10 次撞 EP 且 3 次拖尾撞 `Ulysses Q/K/V A2A`（`2.04×~3.36×`） |
+
+- **新增 Phase 1.5 核心实验矩阵（`DeepSeek-V4.1-Flash` · 专职 `KV-AllGather CP + 稀疏注意力 SparseFlashMla` 主基线）**：
+
+| 实验编号 | 模型与 FSDP2 预取配置 | 并行拓扑 | CP 与稀疏模式 | 规模 / 序列 / 重算 | 观测目标 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Exp D1** | `DS-V4.1` · `P0_Serial_Ref`（关预取） | `F1_CP8_Conflict` | 原生 BSND `KV-AG=8` + `SparseFlashMla` | `S2_1.1GB` / `32K` / `recompute=false` | 标定 V4.1 下 `raw_kv / index_k / compress_kv AG`、`SparseFlashMla`、`EP(top_k=6)`、`Dense/eFSDP` 真实无冲突耗时 |
+| **Exp D2** ⭐ | `DS-V4.1` · `native_1step`（无错峰） | `F1_CP8_Conflict` | 原生 BSND `KV-AG=8` + `SparseFlashMla` | `S2_1.1GB` / `32K` / `recompute=false` | 观测 Source 层（3× AG）与 Reuse 层（1× AG）碰撞倍率，**重点核查短稀疏窗下 `eFSDP AG` 拖尾撞 `EP Dispatch`** |
+| **Exp D3** ⭐ | `DS-V4.1` · `native_1step`（无错峰） | `F1_CP8_Conflict` | 原生 BSND `KV-AG=8` + `SparseFlashMla` | **`S3_2.3GB`** / `32K` / `recompute=false` | 高压 2.3 GB 专家拖尾：复现 `eFSDP AG` 穿破短稀疏窗强撞 `EP Dispatch` 与次层 `KV-AG` |
+| **Exp D4** | `DS-V4.1` · `native_1step` / `custom_hook` | `F1_CP8_Conflict` | 原生 BSND `KV-AG=8` + `SparseFlashMla` | `S2_1.1GB` / **`64K`** / **`recompute=true`** | 验证 64K 长文 + Block 重算下反向重算 `KV-AG` 与 `eFSDP RS` 碰撞（直接对齐 Phase 2 `BWD_RECOMP_CP_DONE` 锚点） |
 
 **验收判据**：
 1. **显存合规**：`S2_1GB` 峰值 HBM `< 55 GB`，`S3_2GB` 峰值 HBM `< 75 GB`，全程零 OOM；
@@ -292,6 +387,34 @@ flowchart TB
     G2 --> H2
     G2 --> H3
 ```
+
+### 7.3 基于 `official/main` 已有机制的增量演进策略与兼容边界
+
+鉴于 `official/main` 已内置 `prefetch_wait_a2a`、`backward_prefetch_on_moe_input`、`get_layer_expert_units()`、`disable_default_backward_prefetch()` 与 `is_backward_recompute()` 等基础能力，Phase 2 **无需推翻重写，而是直接在其之上增量演进**，兼顾零重复造轮子与 `native / custom` 双后端统一支持：
+
+1. **直接复用的主干基础设施**：
+   - **层—专家映射与预取序**：直接调用 [fully_shard_parallel.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py) 的 `get_layer_expert_units()` 与 `get_prefetch_order()` 建立 `Layer ↔ (Dense FSDP, eFSDP, MoE Block)` 映射表，无需自行扫描模型；
+   - **隐式反向预取禁闭**：直接复用 [prefetch.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/distributed/fully_shard_parallel/prefetch.py) 的 `disable_default_backward_prefetch()`；
+   - **已有事件源与触发范式**：直接复用 [dispatcher.py](file:///home/y00609984/code/FSDPTurbo/fsdp_turbo/distributed/expert_parallel/dispatcher.py) 等 3 个 dispatcher 中已埋点的前向 `record_last_expert_a2a_event()`（用于前向 `EP Combine` 避让）；复用 `is_backward_recompute()`（`torch._C._current_graph_task_id() != -1`）识别 Recompute 阶段，无需依赖 `custom` 状态；借鉴 `_register_backward_prefetch_on_moe_input()` 的「对 `target_param_group.unshard()` 延迟调用 + `ag_stream.wait_event()`」无侵入模式。
+
+2. **增量补齐的能力矩阵（对比主干现有两个开关）**：
+
+| 维度 | `official/main` 现有能力 | Phase 2 `comm_stagger` 增量扩展 |
+| :--- | :--- | :--- |
+| **前向 `AG` 错峰** | 仅 `prefetch_wait_a2a`（等待上一层 `EP Combine`） | 保留对上一层 `EP Combine` 的等待，并新增 **CP 出口门控（`FWD_CP_PRIMARY_DONE`）** 与 **可选拆分 `eFSDP AG` 至 `FWD_EP_DISPATCH_DONE`**（防稀疏短窗拖尾撞 `EP`） |
+| **反向 `AG` 错峰** | 仅 `backward_prefetch_on_moe_input`（固定推迟到 `EP Dispatch Bwd` 后，限 `native`） | 扩展为策略可配（`bwd_ag_anchor_policy: auto \| ep_combine \| moe_input`）：`auto` 在含 `CP` 场景优先放到 **`EP Combine Bwd` 后**吃 `MoE GEMM` 窗（避开后续 `Ulysses Bwd` / `Recompute KV-AG`）；无 CP 场景可直接兼容 `moe_input`（放 `EP Dispatch Bwd` 后） |
+| **反向 `RS` 错峰** | ❌ **完全空白** | **核心增量**：对 `Dense RS` 与 `eFSDP RS` 实施**双 Event 门控**（`wait(ev_wgrad) + wait(ev_anchor)`），彻底消除 `eFSDP RS vs Ulysses dOut A2A` 与 `Dense RS vs EP Combine Bwd` 碰撞 |
+| **Recompute 与平面感知** | ❌ **完全空白** | **核心增量**：通过 `is_backward_recompute()` 区分 `RECOMPUTE_FORWARD`，将 `bwd_rs_anchor` 自动顺移至 `BWD_RECOMP_CP_DONE`；通过 `CommPlaneClassifier` 自动对跨超节点隔离 RoCE 平面放行抢跑 |
+
+3. **`native` 与 `custom` 双后端统一支持策略**：
+   - **前向 / 反向 `AG` 门控（后端完全无关）**：统一通过 `_get_module_state(mod)` + `target_param_group.unshard()` + `all_gather_stream / all_gather_copy_in_stream.wait_event()` 实现，天然同时支持 `fsdp_implementation: native` 与 `custom`；
+   - **反向 `RS` 门控（双后端分级支持）**：
+     - **`custom` 模式（推荐，零额外权重驻留）**：在 `fine_grained_fully_shard/param_group.py` 的 `post_backward()` 中**先取梯度并立即执行 `self.reshard()` 释放 BF16 权重**，再将 `_call_foreach_reduce()` 封装为 `DeferredReduceTask` 延迟到锚点下发；
+     - **`native` 模式（全兼容兜底）**：沿用 `prefetch.py` 同款实例级属性覆写模式包装 `param_group.post_backward`，在未达锚点前暂存整次 `post_backward` 调用至 `DeferredReduceTask`，待锚点触发（或 `_root_post_backward_final_callback` 步末兜底）后再注入 `ev_anchor` 并执行原 `post_backward`（权重随梯度多驻留 `~4~10 ms`，约 `+1~2 GB` 瞬时峰值，96 GB HBM 裕度充足）。
+
+4. **配置兼容与互斥校验**：
+   - `comm_stagger.enabled: false`（默认）：完全不介入，`prefetch_wait_a2a` 与 `backward_prefetch_on_moe_input` 按主干原逻辑 100% 透传；
+   - `comm_stagger.enabled: true`：在 `validate_comm_stagger_config()` 中强制校验不允许同时开启 `prefetch_wait_a2a` 或 `backward_prefetch_on_moe_input`（避免重复注册 Hook 造成双倍事件等待），由 `CommStaggerCoordinator` 统一接管前反向全部 `AG/RS` 门控。
 
 ---
 
@@ -402,6 +525,11 @@ sequenceDiagram
     Host->>Comp: 下发 Attn_L Bwd (纯计算 2.5x 巨窗，与 RS 完美并发!)
     Note over AG,RS: AG 与 RS 走独立 Stream 且落入不同计算窗，全程零互抢、零撞 EP/CP!
 ```
+
+> **Phase 1 实测补充（Phase 2 编码前同步注意 3 点）**：
+> 1. **`Dense_L RS` 同步纳入门控**：实测 `Exp 2/3/4` 中每层 `Layer L` 末尾触发的 `Dense_L RS` 会直接撞上进入 `Layer L-1` 反向的 `EP_{L-1} Combine Bwd`（`1.85×` 膨胀），Phase 2 需将 `Dense_L RS` 同样挂载到 `BWD_EP_COMBINE_DONE(L-1)`（`L=0` 步末兜底排空）；
+> 2. **外层 `layer[L]` 与内层 `mlp.experts` 的反向顺序**：当 `layer[L]` 包裹 `mlp.experts` 时，`layer[L]._pre_backward` 先于 `EP_L Combine Bwd` 触发，Phase 2 需同时拦截外层与内层的隐式/显式反向预取并统一绑定至 `BWD_EP_COMBINE_DONE(L)`；
+> 3. **Host 同步点与流复用边界**：`dispatcher.py` 的 `output_splits.tolist()` 每层前向同步一次 `compute_stream`，因此前向 `DeferredPrefetchTask` 务必在 `CP_L` 出口即刻入队（早于 `FlashAttn_L` 与 `dispatch_preprocess`）；另外 `fine_grained_fully_shard` 的 `copy_fsdp_comm_ctx` 共用同一条 `all_gather_stream`，天然保证共享 UB 下「先 Dense 后 eFSDP」串行入队，若未来需要跨超节点 RoCE 隔离平面独立抢跑，再按平面分配独立流。
 
 ---
 
@@ -545,9 +673,11 @@ classDiagram
 distributed:
   # ... 现有 fsdp_plan / ep_plan / cp_plan 保持完全不变 ...
   fsdp_plan:
-    fsdp_implementation: custom   # 错峰调度依托 fine_grained_fully_shard 扩展点
+    fsdp_implementation: custom   # 同时兼容 native 与 custom（推荐 custom，Deferred RS 零额外权重滞留）
     num_to_forward_prefetch: 1
     num_to_backward_prefetch: 1
+    prefetch_wait_a2a: false              # 启用 comm_stagger 时需保持 false（由协调器统一接管）
+    backward_prefetch_on_moe_input: false # 启用 comm_stagger 时需保持 false（由协调器统一接管）
     # ...
 
   comm_stagger:
@@ -560,6 +690,10 @@ distributed:
     enable_forward_stagger: true
     enable_backward_ag_stagger: true
     enable_backward_rs_stagger: true
+    # auto: 含 CP 场景放 EP Combine Bwd 后（吃 MoE GEMM 窗）；无 CP 可选 moe_input 放 EP Dispatch Bwd 后
+    bwd_ag_anchor_policy: auto
+    # 可选：稀疏短窗下将前向 eFSDP AG 拆到 FWD_EP_DISPATCH_DONE(L) 后，借 MoE GEMM 窗预取
+    split_fwd_efsdp_to_moe_window: false
     # 可选：CSA2 Reuse 等 0 主 KV 通信层索引（空则所有层按 CP 模式统一推导）
     reuse_layer_indices: []
     # 可选：单层前向主 Attention 前连续 CP 集体通信次数（0 表示由 CP 类型自动推导，如 KV-AG K+V=2 次，Ulysses QKV=3 次）
@@ -568,16 +702,17 @@ distributed:
 
 ### 9.3 Signal Emitter 极简接入契约（仅 2~3 行无侵入埋点）
 
-在 `ulysses/utils.py`、`kv_allgather/utils.py`、`expert_parallel/dispatcher.py` 的集合通信出口，统一通过一个模块级轻量接口 `emit_comm_done(kind: CommKind)` 发出事件（`coordinator` 未启用时为单次 `None` 判定，零额外开销）：
+在 `context_parallel/communication.py`、`kv_allgather/utils.py`、`expert_parallel/dispatcher*.py` 的集合通信出口，统一通过一个模块级轻量接口 `emit_comm_done(kind: CommKind)` 发出事件（`coordinator` 未启用时为单次 `None` 判定，零额外开销）：
 
-- **`kv_allgather/utils.py` (`kv_allgather`)**：
+- **`kv_allgather/utils.py` (`kv_allgather`)**（以及 `DeepSeek-V4.1` BSND CP 的 `all_gather_tensor_autograd` 封装点）：
   - 前向 `all_gather_tensor_autograd` 返回后调用 `emit_comm_done(CommKind.CP_KV_AG)`；
-  - Coordinator 根据当前 `phase_stack` 自动路由：`FORWARD` → 累加本层 CP 计数，达末次时触发 `FWD_CP_PRIMARY_DONE`；`RECOMPUTE_FORWARD` → 达末次时触发 `BWD_RECOMP_CP_DONE`。
-- **`ulysses/utils.py` (`ulysses_all_to_all`)**：
+  - Coordinator 根据当前 `phase_stack` 与 `is_backward_recompute()` 自动路由：`FORWARD` → 累加本层 CP 计数，达末次时触发 `FWD_CP_PRIMARY_DONE`；`RECOMPUTE_FORWARD` → 达末次时触发 `BWD_RECOMP_CP_DONE`。
+- **`context_parallel/communication.py` (`all_to_all`，覆盖 `ulysses_attention.py` 与 `ulysses/utils.py`)**：
   - 通过薄 `autograd.Function` 或 Tensor Backward Hook，在前向 QKV 末次 A2A 后触发 `FWD_CP_PRIMARY_DONE`（若在 `RECOMPUTE_FORWARD` 则触发 `BWD_RECOMP_CP_DONE`）；在反向第 1 次 A2A（即 `Out` 梯度 A2A）后触发 `BWD_CP_PRIMARY_DONE`。
-- **`expert_parallel/dispatcher.py` (`alltoall_dispatch` / `alltoall_combine`)**：
-  - 在 `alltoall_combine` 的反向出口触发 `BWD_EP_COMBINE_DONE`（放行 `Bwd AG`）；
-  - 在 `alltoall_dispatch` 的反向出口触发 `BWD_EP_DISPATCH_DONE`（无重算/CSA2 时放行 `Bwd RS`）。
+- **`expert_parallel/dispatcher.py` / `dispatcher_mc2.py` / `domino_dispatcher.py` (`alltoall_dispatch` / `alltoall_combine`)**：
+  - 前向 `alltoall_combine` 出口直接复用主干已有的 `record_last_expert_a2a_event()` 机制（同步通知 `FWD_EP_COMBINE_DONE`），可选在 `alltoall_dispatch` 出口补发 `FWD_EP_DISPATCH_DONE`；
+  - 在 `alltoall_combine` 的反向出口触发 `BWD_EP_COMBINE_DONE`（放行 `Bwd AG` 与上一层 `Dense RS`）；
+  - 在 `alltoall_dispatch` 的反向出口触发 `BWD_EP_DISPATCH_DONE`（无重算/CSA2 时放行 `Bwd RS`，或在 `moe_input` 策略下放行 `Bwd AG`）。
 
 ---
 
@@ -646,15 +781,17 @@ stateDiagram-v2
   - `Bwd AG (L-1)` 挂在 `EP_L Combine Bwd` 后吃满 **窗口 1（`MoE GEMM Bwd`, 2× 计算窗）**；
   - `Bwd RS (MoE_L)` 挂在 **`CP Bwd A2A #1`（`Out` 梯度 A2A）之后**，精准落入 **窗口 2（`FlashAttn Bwd`, 2.5× 超长计算窗）**，两端避开 `EP Disp Bwd`、`CP Bwd #1` 和 `CP Bwd #2`！
 
-### 11.2 场景 2：CSA2 Full 层、CSA2 Reuse 层与多张量 `KV AllGather`
+### 11.2 场景 2：DeepSeek-V4.1 CSA2 Source / Reuse 异构层与稀疏短窗拖尾控制
 
-- **多张量串行 `KV AG` 计数保护**：
-  - 审阅 `kv_allgather_attention.py` 可知：标准 GQA 调用 2 次 `kv_allgather`（`key` + `value`）；DeepSeek-V4 压缩注意力非共享 KV 最多调用 4 次（`sliding_k`, `compressed_k`, `sliding_v`, `compressed_v`），共享 KV 调用 2 次。
-  - `StaggerPlanBuilder` 在初始化阶段自动（或按配置 `expected_fwd_cp_calls_per_layer`）确定每层前置 CP 调用次数 $N_{\text{cp}}$；Emitter 仅在 `counter == N_cp` 时记录最终 `ev_anchor` 并开闸，避免在 `key` 完、`value` 刚起跑时提前误放。
-- **CSA2 Reuse 层防漏触发机制**：
-  - CSA2 Reuse 层直接复用前序 Full 层的压缩 KV 与稀疏索引，**主路径为 0 次 KV AG**。
-  - 若机械地把 Reuse 层也挂在 `FWD_CP_PRIMARY_DONE` 上，该层的下层预取会一直拖到层退出兜底才触发，丧失掩盖窗口！
-  - 因此 `StaggerPlanBuilder` 根据 `comm_stagger.reuse_layer_indices`（或 `layer_types` 元信息），直接将 Reuse 层的 `fwd_prefetch_anchor` 设为 **`FWD_LAYER_ENTER`**——层头无阻塞直发 `L+1` 预取，远在 `EP_L Dispatch` 之前即全部落袋！
+- **按最新 `official/main` 源码审计修正的逐层 `KV-AG` 计数**：
+  - 审阅 `fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py` 可知，在 **BSND KV-AllGather CP** 下：
+    - **KV + Index Source 层**（`layer_id in kv_source_layers` 且 `compress_ratio > 0`）：进入 `SparseFlashMla` 前串行调用 **3 次 `kv_allgather`**（`1. raw kv` → `2. index_k` → `3. compress_kv`）；
+    - **Reuse 层 / Sliding-only 层 / Candidate Consumer 层**（`owns_k = False`）：仍需为本层滑窗调用 **1 次 `kv_allgather`**（`raw kv`，并非 0 次）；
+    - 仅在 `packed-TND` 且采用 `halo_prefix`（或未来纯 0-AG 模型层）时，Reuse 层才可能出现 0 次主 KV-AG（对应配置 `reuse_layer_indices` 走 `FWD_LAYER_ENTER` 直发）。
+  - `StaggerPlanBuilder` 支持**逐层指定** `expected_fwd_cp_calls[layer_idx]`（或从模型层的 `is_kv_source / compress_ratio` 属性自动推导：Source 层 = `3`、Reuse/Sliding 层 = `1`）；Emitter 仅在 `counter == expected_fwd_cp_calls[layer_idx]` 时记录 `ev_anchor` 开闸，确保绝不在第 1 次 `raw kv` 刚结束时提前放行撞死紧随其后的 `index_k / compress_kv` AG！
+- **稀疏短计算窗下的 `eFSDP AG` 拖尾二次防撞策略**：
+  - 由于 `SparseFlashMla` 仅算 `window_size(128) + index_topk(512)` 稀疏块，无 Indexer 的 Reuse 层前向计算窗可能短于 `S2/S3` 的 `eFSDP AG`（`6~12 ms`），导致 `eFSDP AG` 尾部伸入本层 `EP_L Dispatch`；
+  - 错峰框架通过三层防线应对：① **固定「先 Dense 后 eFSDP」放行序**，确保体积小的 `Dense_{L+1} AG (~1 ms)` 必在稀疏窗内安全落袋；② **支持前向分拆锚点（可选扩展）**：当配置 `split_fwd_efsdp_to_moe_window: true` 且 `eFSDP` 与 `EP` 处于同一共享 UB 平面时，仅将 `Dense_{L+1} AG` 挂在 `FWD_CP_PRIMARY_DONE`，而把大体积 `eFSDP_{L+1} AG` 挂到 `FWD_EP_DISPATCH_DONE(L)` 之后、借 `MoE_L GroupedGEMM` 窗口完成预取（`L+1` 专家直到 `L+1` 进 MoE 时才使用，时间充裕）；③ 跨超节点 RoCE 隔离平面由 `CommPlaneClassifier` 自动识别并直发抢跑，免除拖尾顾虑。
 
 ### 11.3 场景 3：Activation Checkpointing（Recompute 开启 vs 关闭）
 
@@ -715,18 +852,18 @@ stateDiagram-v2
 
 | 阶段 | 核心交付物 | 改动范围 | 验证目标 |
 | :--- | :--- | :--- | :--- |
-| **Phase 1（当前下一步）** | 8 卡原生 FSDP2 模拟训练与冲突基线取证 | 仅新建 `FSDPTurbo/examples/comm_contention_8p/`（**零改 `fsdp_turbo/` 核心**） | 跑通 `Exp 1~4`，在 Ascend Profiler 中固化 5 类冲突倍率与单步耗时基线 |
-| **Phase 2（框架错峰实现）** | 落地 `distributed/comm_stagger/` + `CommStaggerConfig` + Emitter/Consumer 最小接线 + 单元测试 | `fsdp_turbo/distributed/comm_stagger/`、`fine_grained_fully_shard/`、CP/EP 出口 2 行埋点、`fsdp_turbo_config.py`、`fsdp_turbo.py` 及同步文档 | 在同一套 `comm_contention_8p` 实验上开启 `comm_stagger.enabled: true`，验证 CP 膨胀从 `~2.0×` 压回 `~1.0×`、端到端 Step Time 显著缩短 |
-| **Phase 3（生产模型与大集群外推）** | 适配 DeepSeek-V4 CSA2 Full/Reuse 混合层 + Recompute 开启回归 + 跨超节点平面感知验证 | 配置与模型 Adapter 回归测试 | 覆盖 20T 超节点双平面生产场景 |
+| **Phase 1（✅ 已完成清理并在 `official/main` 重跑）** | 8 卡 `Qwen3Moe` 模拟训练与冲突基线取证（专职 **`Ulysses CP`** 主基线） | `FSDPTurbo/examples/comm_contention_8p/`（已清理 KV-AG，采用 `_fsdp_turbo_flash_causal` + `all2all` + `split_com_groups`） | 已在 `ys_debug_fsdp` 跑通 `Exp 1~3`（S2 Serial/Native + S3 Native），实测结果见 [8卡950DT_FSDP2基线冲突实测报告.md](8卡950DT_FSDP2基线冲突实测报告.md) |
+| **Phase 1.5（📋 方案已定稿 · 待编码实测）** | 8 卡 **`DeepSeek-V4.1-Flash`（`BSND KV-AG CP=8 + SparseFlashMla + QLI/QSLI`）** 稀疏冲突基线取证 | `FSDPTurbo/examples/comm_contention_8p/` 新增 `train_dsv41_contention_bench.py` 与配置（**零改 `fsdp_turbo/` 核心**） | 跑通 `Exp D1~D4`（32K S2/S3 + 64K Recompute），量化 Source/Reuse 异构层冲突及**短稀疏窗下 `eFSDP AG` 拖尾撞 `EP Dispatch`** |
+| **Phase 2（基于主干机制增量演进）** | 复用 `fully_shard_parallel` 现有预取/Event 基础设施，增量落地 `distributed/comm_stagger/` + `CommStaggerConfig` + `RS`/CP 门控与单元测试（兼顾 `native / custom`） | `fsdp_turbo/distributed/comm_stagger/`、复用 `fully_shard_parallel/` 与 `record_last_expert_a2a_event`、CP/EP Bwd 2 行埋点、`fine_grained_fully_shard/`、`fsdp_turbo_config.py`、`fsdp_turbo.py` | 在 **`Qwen3Moe`（Ulysses）** 与 **`DeepSeek-V4.1-Flash`（稀疏 KV-AG + Recompute）** 两套基线上同步验证错峰收益，将 CP/EP 碰撞膨胀压回 `~1.0×` |
+| **Phase 3（大集群外推与生产回归）** | 384+ 卡跨超节点 RoCE/UB 双平面感知验证 + `packed-TND CP` 适配回归 | 配置与多机回归测试 | 覆盖 20T 超节点双平面生产场景 |
 
 ---
 
 ## 13. 综合审阅确认清单
 
-请综合审阅第一部分（8 卡基线实验）与第二部分（`FSDPTurbo` 错峰框架设计），确认以下 5 项后我即可进入 **Phase 1** 编码：
+请审阅 v3.1 更新后的双模型基线与增量错峰方案，确认以下 4 项后即可推进 **Phase 1.5（DeepSeek-V4.1 编码实测）** 与 **Phase 2（错峰框架增量开发）**：
 
-1. **Phase 1 模型与 8 卡冲突配置**：确认采用 `FSDPTurbo` + `Qwen3MoeForCausalLM (sdpa)` + `F1_CP8_Conflict (fsdp=8, cp=8, ep=2, efsdp=4)`，并在实验脚本中补齐 `native` 1 步含 `eFSDP` 预取链；
-2. **Phase 1 优化器开关**：确认默认是否关闭 `AdamW`（仅前反向通信压测，与 `train_pro_comm.py` 一致，通过 `--enable-optimizer` 按需开启），或默认开启 `AdamW`；
-3. **Phase 2 错峰框架落位**：确认将错峰调度子系统落位在 `fsdp_turbo/distributed/comm_stagger/`，依托 `fine_grained_fully_shard`（`FSDPState` / `FSDPParamGroup`）扩展点接入，遵循「Host 延迟下发 + Device 硬件 Event 门控」范式；
-4. **Phase 2 跨流门控细节**：确认前向双流（`copy_in` + `all_gather`）联合门控 + 末次 CP 计数触发、反向立即 `reshard()` + `ev_wgrad_ready & ev_anchor` 双重门控 + `RECOMPUTE_FORWARD` 自动顺移策略；
-5. **Phase 2 平面感知策略**：确认 `CommPlaneClassifier` 按 `auto`（隔离平面自动直发抢跑、共享 UB 强制错峰）作为默认策略，并保留 `always` 开关便于 8 卡消融验证。
+1. **双模型基线分工**：确认以 **`DeepSeek-V4.1-Flash`**（6 层异构 `SparseFlashMla + QLI/QSLI`，剥离 Engram/ViT）专职承接 **`KV-AllGather CP + 稀疏注意力`** 冲突与错峰验证，同时以重跑后的 **`Qwen3Moe`**（Phase 1 已完成）专职承接 **`Ulysses CP`** 场景；
+2. **Phase 1.5 算子开关确认**：确认目标 950DT 容器内已安装支持 `SparseFlashMla` + `QuantLightningIndexer` + `Compressor` 的 `cann_ops_transformer` 算子包（以及 `mhc_pre_sinkhorn_premix` 对 `dim=5120` 是否走 `ascendc` 或先用 `eager`）；
+3. **Phase 2 基于主干机制增量演进**：确认直接复用 `official/main` 已有的 `get_layer_expert_units`、`disable_default_backward_prefetch`、`record_last_expert_a2a_event` 与 `is_backward_recompute` 增量落地 `comm_stagger`（同时兼容 `native` 与 `custom`），并在启用 `comm_stagger.enabled: true` 时校验其与零散开关 `prefetch_wait_a2a` / `backward_prefetch_on_moe_input` 互斥，由协调器统一覆盖 CP/EP 与 `AG/RS`；
+4. **Phase 2 逐层计数、短窗与平面感知**：确认 `StaggerPlanBuilder` 按真实源码支持逐层 `expected_fwd_cp_calls`（Source 层 `3` 次、Reuse/Sliding 层 `1` 次），支持按需开启 `split_fwd_efsdp_to_moe_window`，且 `comm_stagger.enabled` 默认 `false`（关闭零开销）、开启时 `plane_policy: auto` 自动识别共享 UB 平面与跨超节点 RoCE 隔离平面。
