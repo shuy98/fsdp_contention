@@ -867,3 +867,58 @@ stateDiagram-v2
 2. **Phase 1.5 算子开关确认**：确认目标 950DT 容器内已安装支持 `SparseFlashMla` + `QuantLightningIndexer` + `Compressor` 的 `cann_ops_transformer` 算子包（以及 `mhc_pre_sinkhorn_premix` 对 `dim=5120` 是否走 `ascendc` 或先用 `eager`）；
 3. **Phase 2 基于主干机制增量演进**：确认直接复用 `official/main` 已有的 `get_layer_expert_units`、`disable_default_backward_prefetch`、`record_last_expert_a2a_event` 与 `is_backward_recompute` 增量落地 `comm_stagger`（同时兼容 `native` 与 `custom`），并在启用 `comm_stagger.enabled: true` 时校验其与零散开关 `prefetch_wait_a2a` / `backward_prefetch_on_moe_input` 互斥，由协调器统一覆盖 CP/EP 与 `AG/RS`；
 4. **Phase 2 逐层计数、短窗与平面感知**：确认 `StaggerPlanBuilder` 按真实源码支持逐层 `expected_fwd_cp_calls`（Source 层 `3` 次、Reuse/Sliding 层 `1` 次），支持按需开启 `split_fwd_efsdp_to_moe_window`，且 `comm_stagger.enabled` 默认 `false`（关闭零开销）、开启时 `plane_policy: auto` 自动识别共享 UB 平面与跨超节点 RoCE 隔离平面。
+
+---
+
+## 14. Phase 2 增量分阶段开发与验证路线（M1 → M6）
+
+> **背景同步**：截至当前，`Phase 1`（`Qwen3Moe` Ulysses CP `Exp 1~3`）与 `Phase 1.5`（`DeepSeek-V4.1-Flash` 原生 BSND KV-AG CP `Exp D1~D4`）基线收集与冲突复现已全部完成，实测细节分别见 [8卡950DT_Qwen3_MoE_UCP基线冲突实测报告.md](8卡950DT_Qwen3_MoE_UCP基线冲突实测报告.md) 与 [8卡950DT_DeepSeekV41_KVAG基线冲突实测报告.md](8卡950DT_DeepSeekV41_KVAG基线冲突实测报告.md)。基于两套同口径基线，Phase 2 错峰调度系统按「**低风险先验真、通信平面感知后置、由简入繁叠加验证**」原则拆解为 **M1 → M6** 六个增量里程碑。
+
+### 14.1 总体增量策略与通信平面感知优先级说明
+
+- **为什么将通信平面感知（`CommPlaneClassifier`）放低至最后（M6）？**
+  1. **8 卡 FullMesh 硬件边界限制**：`CommPlaneClassifier` 的核心生产价值在于区分「超节点内共享 UB（`SHARED_UB`）」与「纯跨超节点 RoCE（`ISOLATED_PLANE`）」，从而放行慢速跨超节点 RoCE 通信抢跑掩盖；当前 8×950DT 为机内直连 FullMesh 环境，既无 UB Switch 也无 RoCE 双平面，仅能构造少量正交 Peer（如 `T2`），无法实机验证跨超节点 RoCE 掩盖收益。
+  2. **极简解耦策略**：M1~M5 开发阶段仅在 `CommStaggerConfig` 中预留 `plane_policy: Literal["auto", "always", "off"]` 配置项与一个 10 行极简 Stub（默认均判定为 `SHARED_UB` 并执行门控）。待核心错峰全链路在 8 卡打通后，再于 **M6** 通过纯 Python 单元测试 Mock `supernode_size=384` 与正交拓扑补全 `CommPlaneClassifier` 逻辑，实机性能验证留待 Phase 3 多机超节点集群展开。
+
+### 14.2 M1 → M6 六阶段功能模块拆分与验证矩阵
+
+| 里程碑 | 功能模块拆分 | 核心改动与复用范围 | 对应消除的实测冲突数据 | 优先验证靶点（由简到繁） | 优先级 |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| **M1** | **错峰底座 + 前向 `AG` 错峰** | `CommStaggerConfig`（配置与互斥校验）、`CommStaggerCoordinator` 最小核心（事件总线 + `DeferredPrefetchTask` + 逐层 CP 计数 + 层退出 `flush` 兜底）、前向 `AG` 双流 `wait_event`（`all_gather_copy_in_stream` + `all_gather_stream`）、前向 CP Emitter（KV-AG 与 Ulysses QKV 末次 A2A）+ 复用主干 `record_last_expert_a2a_event` | **前向 `Dense FSDP AG vs KV-AG`**（`Exp D2` 5/5 稳态层 100% 命中，Dense AG 膨胀 **`3.9×~8.6×`**，CP 膨胀 **`2.0×~8.6×`**）+ 前向 `AG vs 上层 EP Combine` | **`DeepSeek-V4.1 Exp D2`**（`S2`, `32K`, `recompute=false`）为主；`Qwen3Moe Exp 2` 辅助回归 | **P0（首选第一步）** |
+| **M2** | **反向 `AG` 错峰** | 复用主干 `prefetch.py` 的 `disable_default_backward_prefetch()`；在 `dispatcher*.py` 补反向 `EP Combine Bwd` Emitter（`BWD_EP_COMBINE_DONE`）；按 `[MoE_{L-1}, Dense_{L-1}]` 反转序释放 `Bwd AG`（复用 M1 延迟队列与双流门控） | **反向 `Dense/eFSDP AG vs EP Combine Bwd`**（双模型 **6/6 层 100% 命中**：`Exp 2/3` 中 EP 膨胀 **`1.73×~1.89×`**、Dense AG 膨胀 **`1.65×~1.84×`**；`Exp D2/D3` 中 Dense AG 膨胀 **`1.86×~3.31×`**、EP 膨胀 **`1.16×~1.42×`**） | **`DeepSeek-V4.1 Exp D2/D3`** + **`Qwen3Moe Exp 2/3`**（双模型同步见效） | **P0（紧接 M1）** |
+| **M3** | **反向 `RS` 门控（主干空白区核心增量）** | 新增 `DeferredReduceTask`、双 Event 门控（`wait(ev_wgrad) + wait(ev_anchor)`）、步末 `_root_post_backward_final_callback` 强制排空；补 `Ulysses dOut A2A`（`BWD_CP_PRIMARY_DONE`）与 `EP Dispatch Bwd`（`BWD_EP_DISPATCH_DONE`）Emitter；改造 `fine_grained_fully_shard/param_group.py`（`custom` 立即 `reshard` 零额外权重滞留 + `native` 实例级包装兜底），同步纳管 `Dense_L RS` 与 `eFSDP_L RS` | **反向 `eFSDP RS vs Ulysses dOut A2A`**（`Exp 2/3` 6/6 层 100% 命中：`S2` **`1.70×~2.19×`**、`S3` **`2.49×~2.85×`**）+ **`Dense RS vs EP Combine Bwd`**（**`~1.85×`**） | **`Qwen3Moe Exp 2 & Exp 3`**（`S2/S3` Ulysses CP）+ 梯度数值一致性与显存峰值校验 | **P0（核心高收益）** |
+| **M4** | **稀疏短窗前向 `eFSDP AG` 拆分** | 新增 `split_fwd_efsdp_to_moe_window` 开关 + 前向 `EP Dispatch` 出口 Emitter（`FWD_EP_DISPATCH_DONE`）；将小体积 `Dense_{L+1} AG` 留在 `FWD_CP_PRIMARY_DONE`（吃稀疏 Attn 窗），将大体积 `eFSDP_{L+1} AG` 拆到 `FWD_EP_DISPATCH_DONE(L)` 后借 `MoE_L GEMM` 窗口预取 | 专治 **`DeepSeek-V4.1 S3`** 短稀疏窗（`0.47~3.31 ms`）下 **`eFSDP AG (14.6 ms)` 10/10 双撞 `EP Dispatch + Combine`** 与 `L0` 撞 `KV-AG`（最高 **`13.2×`** Elapse 抖动） | **`DeepSeek-V4.1 Exp D3`**（`S3 2.26GB`, `32K`）与 `Exp D2` | **P1（高压短窗进阶）** |
+| **M5** | **Recompute 阶段感知与锚点顺移** | 结合 `is_backward_recompute()` 与 `ExecutionPhase`（区分 `FORWARD` 与 `RECOMPUTE_FORWARD`），防重算期误触发前向预取；在重算 CP 出口发射 `BWD_RECOMP_CP_DONE` 并自动顺移 `bwd_rs_anchor`，同时协同重算期 `Dense/eFSDP AG vs EP` | **`Exp D4 (64K + recompute=true)`** 中翻倍的反向重算 `Dense/eFSDP AG vs EP`（11+ 次碰撞，单次重叠最高 `10.64 ms`，Dense AG 最大拉长至 `17.75 ms`）与重算 `KV-AG` 冲突 | **`DeepSeek-V4.1 Exp D4`**（`64K` + `recompute=true`）+ `Qwen3Moe` 开启 `recompute=true` 回归 | **P1（长文重算进阶）** |
+| **M6** | **通信平面感知 + 全并行降级矩阵** | 补全 `CommPlaneClassifier`（按 `supernode_size` / Peer 交集区分 `SHARED_UB` 与 `ISOLATED_PLANE`）与无 CP / 无 EP / 纯 Dense / 梯度累积降级矩阵 | 避免跨超节点 RoCE 隔离平面被误门控，保障多并行维组合通用性 | 8 卡以**单元测试 Mock + 正交拓扑对照**为主；跨超节点收益留待 Phase 3 多机验证 | **P2（低优先级后置）** |
+
+### 14.3 由简入繁的增量验证递进路径
+
+```text
+[S2 32K 非重算] M1 (前向 AG 错峰: Exp D2 / Exp 2)
+       │
+       ▼
+[S2 32K 非重算] M2 (补齐反向 AG 错峰: Exp D2 & Exp 2 双模型全链路 AG 错峰)
+       │
+       ▼
+[Ulysses S2/S3] M3 (攻克反向 RS 双 Event 门控: Exp 2/3 消除 eFSDP RS vs dOut A2A + 梯度精度/显存校验)
+       │
+       ▼
+[DS-V4.1 S3 32K] M4 (开启 split_fwd_efsdp_to_moe_window: Exp D3 解决短稀疏窗 eFSDP AG 穿窗双撞 EP)
+       │
+       ▼
+[DS-V4.1 64K 重算] M5 (开启 Recompute 阶段感知: Exp D4 消除重算期 AG/RS 与 EP/KV-AG 碰撞)
+       │
+       ▼
+[单元测试 + 多机] M6 (CommPlaneClassifier 平面感知 + 全降级矩阵 + Phase 3 超节点回归)
+```
+
+### 14.4 首个启动里程碑（M1）建议与验收判据
+
+1. **首选切入点**：立即启动 **M1（错峰底座骨架 + 前向 `AG` 错峰）**，首个验证靶点选定 **`DeepSeek-V4.1 Exp D2`（`S2`, `32K`, `recompute=false`）**，并在验证通过后用 `Qwen3Moe Exp 2` 跑一轮零回归确认。
+2. **核心选择理由**：
+   - **底层范式一次验真、风险最低**：M1 即可在 8×950DT 真机跑通全系统最关键的「Host 侧延迟下发 + Device 侧双流 `wait_event`（零 Host 阻塞）+ 逐层 CP 计数（Source 3× / Reuse 1×）+ 层退出兜底 `flush`」机制，且完全不触碰反向 Autograd 梯度归约路径，无丢梯度或数值正确性风险。
+   - **冲突靶点最显著、对比最直观**：`Exp D2` 基线中前向 `Dense FSDP AG vs KV-AG` 为 **5/5 稳态层 100% 必现**，且膨胀倍率最高（Dense AG `3.9×~8.6×`、KV-AG `2.0×~8.6×`），M1 上线后可在 Profiler `communication.json` 中直观验证前向并发碰撞清零。
+   - **同口径平滑衔接 M2**：M1 可直接在现有 `native` 基线配置上做同口径对比，且搭好 `CommStaggerConfig` 与 `CommStaggerCoordinator` 底座后，M2（反向 `AG` 错峰）仅需极小增量即可同步闭环双模型的前反向 `AG` 冲突。
+3. **M1 验收判据**：
+   - `comm_stagger.enabled: false` 时与既有 `Exp D2` / `Exp 2` 基线性能、显存及行为完全一致（零开销）；
+   - `comm_stagger.enabled: true` 时，`Exp D2` Step 4/5 Profiler 中前向稳态层 `Dense FSDP AG vs KV-AG` 重叠对数降至 **0**，前向 `KV-AG` 与 `Dense AG` 耗时回落至接近 `Exp D1` 无冲突单跑基准（`~1.0×`），无死锁且单步耗时较基线 `1083.6 ms` 净改善。
