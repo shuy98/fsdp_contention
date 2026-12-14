@@ -1,60 +1,56 @@
-# Ascend 950 (8-NPU) eFSDP vs CP 通信并发冲突验证（Round 1 · 无 QoS）
+# 昇腾 950DT FSDP2 / CP / EP 通信竞争与错峰调度
 
-本目录包含用于 8 卡昇腾 950（单机 FullMesh）的单算子通信并发冲突测试代码与一键执行脚本，对比 **串行（M0）**、**对齐并发（M1）** 与 **稳态背景流并发（M2）** 下的耗时膨胀与带宽折损，并附带独立的 Ascend Profiler 硬件采集校验。
+本仓库用于整理 8 卡昇腾 950DT（96 GB HBM / 机内 FullMesh UB）环境下多维混合并行通信冲突复现、错峰调度架构设计、实测报告与单算子压测脚本。
 
-## 文件说明
-- `bench_fsdp_cp_contention.py`：8 卡 HCCL 单算子压测与 Ascend Profiler 采集主程序。
-- `run_round1.sh`：一键启动脚本（自动设置 `HCCL_BLOCKING_WAIT=0`、采集 `npu-smi` 拓扑、执行全量实验并打包反馈数据）。
+---
 
-## 一键执行命令
+## 背景与核心目标
 
-将 `fsdp_cp_contention/` 拷贝至 8 卡昇腾 950 环境，激活 CANN 与 `torch_npu` 环境后执行：
+- **多维并行共享链路劣化**：万亿至 20T 级稀疏 MoE 模型在长序列训练中需叠加 `Dense FSDP2 + eFSDP + EP + CP (Ulysses / KV-AllGather)` 并行。当背景权重同步（`AG` / `RS`）与计算关键路径上的 `CP` / `EP` 共享机内 UB 物理链路并发时，单算子压测已证实通信耗时膨胀 **`2.0×~2.4×`**，在端到端模型中甚至高达 **`1.7×~8.6×`**。
+- **核心工程挑战**：包括小规模 8 卡直连下的非正交拓扑与稀疏短计算窗还原、前反向多流交织冲突（`AG` / `RS` 跨域互抢）、异步流「Future Event 失效悖论」与显存红线约束，以及对异构层、激活重算与通算融合（`MegaMoE` 等）场景的通用适配。
+- **三阶段推进脉络**：① 单算子硬件带宽与 QoS 摸底压测（Round 1 / Round 2）→ ② 基于 `FSDPTurbo` 的双模型（`Qwen3-MoE` Ulysses CP + `DeepSeek-V4.1` 稀疏 KV-AG CP）基线冲突取证 → ③ 低侵入硬件 Event 门控错峰调度落地（M1→M6）。
 
-```bash
-cd fsdp_cp_contention
-chmod +x run_round1.sh
+---
 
-# 1. 一键跑完 Round 1 全量 12 组实验（T1 8x8 + T2 4x2，AG vs A2A & AG vs AG，S1/S2/S3，含 Ascend Profiler）
-bash run_round1.sh
-```
+## 核心文档与代码仓库导航
 
-### 常用可选命令
-```bash
-# 仅先快速冒烟（不抓 Profiler，只跑 10 轮）
-bash run_round1.sh --no-profiler --iters 10
+| 类别 | 资源名称 | 内容说明 |
+| :--- | :--- | :--- |
+| **总体设计方案** | [8卡950DT_FSDP2模拟训练与冲突构造设计方案.md](8卡950DT_FSDP2模拟训练与冲突构造设计方案.md) | 背景挑战、8 卡全维强冲突拓扑、20T 缩放双模型设计、零 Host 阻塞错峰架构、全场景流水图与 M1→M6 演进规划 |
+| **基线实测报告** | [实验报告/8卡950DT_FSDP2通信冲突基线实测报告.md](实验报告/8卡950DT_FSDP2通信冲突基线实测报告.md) | Phase 1 `Qwen3-MoE`（`Exp 1~3`）与 Phase 1.5 `DeepSeek-V4.1-Flash`（`Exp D1~D4`）全量冲突基线与复现指令 |
+| **错峰实测报告** | [实验报告/8卡950DT_M1前向AG错峰实测报告.md](实验报告/8卡950DT_M1前向AG错峰实测报告.md) | Phase 2 首阶段（M1 错峰底座 + 前向 AG 错峰）8 卡实机对比数据、Loss/显存校验与复现指令 |
+| **框架与复现仓库** | [FSDPTurbo（fsdp_ep_cp_cc 分支）](https://gitcode.com/shuy98/FSDPTurbo/tree/fsdp_ep_cp_cc) | `comm_stagger` 错峰调度源码实现及 `examples/comm_contention_8p/` 下 8 卡端到端复现脚本与配置 |
 
-# 只抓 rank 0,1 的 Profiler（减少磁盘占用，推荐在磁盘紧张时使用）
-bash run_round1.sh --profiler-ranks 0,1
+---
 
-# 指定自定义输出目录
-OUTPUT_DIR=./results/exp_950_r1 bash run_round1.sh
+## 仓库目录结构
 
-# 如需顺手补测反向 ReduceScatter 冲突或超长文 S4
-bash run_round1.sh --op-pairs ag_vs_a2a,ag_vs_ag,rs_vs_rs --shapes S1_v4pro_512M_128M,S2_20T_1024M_256M,S3_20T_2048M_512M,S4_20T_2048M_1024M
-```
-
-## 默认测试矩阵（12 组）
-- **拓扑（2 组）**：
-  - `T1_overlap_8x8`：`eFSDP=8` + `CP=8`（独立 HCCL 通信域，模拟共享物理上行链路 & Dense FSDP 覆盖 CP）
-  - `T2_ortho_cp4_fsdp2`：`CP=4` × `eFSDP=2`（FullMesh 下 Peer 零重合，剥离片内 HBM/SDMA/AIV 竞争，默认自动对齐单卡净流量）
-- **算子对（2 组）**：
-  - `ag_vs_a2a`：`eFSDP AllGather` vs `CP AlltoAll`（前向 Ulysses）
-  - `ag_vs_ag`：`eFSDP AllGather` vs `CP KV AllGather`（前向 CSA2 Full）
-- **Shape 档位（3 组，BF16）**：
-  - `S1_v4pro_512M_128M`：512 MB vs 128 MB（DeepSeek-V4-Pro 1.6T 基线）
-  - `S2_20T_1024M_256M`：1 GB vs 256 MB（20T 常规主力）
-  - `S3_20T_2048M_512M`：2 GB vs 512 MB（20T 高压主战）
-
-## 导出目录结构（保存在执行目录下的 `results/round1_<timestamp>/`）
 ```text
-results/round1_<timestamp>/
-├── summary.md                 # 核心对比报告（最直观，推荐先看）
-├── summary.csv                # 全量汇总指标表（每个 Case 一行）
-├── profiler_verify.csv        # 自动从 Ascend Profiler 提取的 HCCL 硬件重叠校验表
-├── env_info.json              # PyTorch / torch_npu / HCCL 环境变量快照
-├── npu_topo.txt               # npu-smi 芯片型号与 8 卡互联拓扑
-├── run.log                    # 完整运行日志
-├── raw_metrics/               # 各 Case 逐卡、逐轮原始 JSON
-├── profiler/                  # 各 Case 独立 Ascend Profiler 原始目录（含 step_mapping.json 与 trace_view.json）
-└── feedback_bundle.tar.gz     # 轻量化汇总包（可直接发回用于深入分析）
+fsdp_cp_contention/
+├── 8卡950DT_FSDP2模拟训练与冲突构造设计方案.md   # 总体设计方案（含冲突构造与错峰架构设计）
+├── 实验报告/
+│   ├── 8卡950DT_FSDP2通信冲突基线实测报告.md     # 双模型（Ulysses & KV-AG）基线冲突实测报告
+│   └── 8卡950DT_M1前向AG错峰实测报告.md          # M1 前向 AG 错峰实机验收报告
+├── 单算子压测/
+│   ├── bench_fsdp_cp_contention.py               # Round 1：8 卡单算子通信并发冲突基准压测脚本
+│   ├── run_round1.sh                             # Round 1 一键启动脚本
+│   ├── bench_fsdp_cp_qos.py                      # Round 2：8 卡单算子流控 / QoS 摸底压测脚本
+│   └── run_round2_qos.sh                         # Round 2 一键启动脚本
+└── figures/                                      # 全场景冲突 vs 错峰对比流水图（SVG）
+```
+
+---
+
+## 单算子压测快速运行
+
+> 双模型全链路基线与 M1 错峰实机的复现脚本及执行命令位于 `FSDPTurbo/examples/comm_contention_8p/`，具体指令见对应[基线实测报告](实验报告/8卡950DT_FSDP2通信冲突基线实测报告.md#5-复现脚本与执行指令)与[M1 实测报告](实验报告/8卡950DT_M1前向AG错峰实测报告.md#5-复现脚本与执行指令)。
+
+在 8 卡昇腾 950DT 环境（激活 CANN 与 `torch_npu` 后）运行单算子压测：
+
+```bash
+# 1. Round 1：单算子通信并发冲突验证（Serial vs Overlap）
+bash 单算子压测/run_round1.sh
+
+# 2. Round 2：单算子流控 / QoS 验证
+bash 单算子压测/run_round2_qos.sh
 ```
