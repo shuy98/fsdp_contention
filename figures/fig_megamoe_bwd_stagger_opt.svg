@@ -96,8 +96,8 @@
 <text x="836.8" y="279.4" text-anchor="end" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" font-weight="700" fill="#A81C24">record / wait</text>
 <rect x="152" y="380" width="22" height="12" rx="2" fill="#F8F9FA" stroke="#A8B0B8" stroke-width="1.2" stroke-dasharray="3,2"/>
 <text x="182" y="390" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.5" fill="#4A5058">虚线框：原始默认调度</text>
-<rect x="357" y="380" width="22" height="12" rx="2" fill="#DCEBE3" stroke="#5E8E76" stroke-width="1.2"/>
-<text x="387" y="390" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.5" fill="#4A5058">实线块：多流错峰优化</text>
-<line x1="562" y1="386" x2="586" y2="386" stroke="#A81C24" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-red)"/>
-<text x="592" y="390" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.5" fill="#4A5058">红线箭头：event 同步</text>
+<rect x="387" y="380" width="22" height="12" rx="2" fill="#DCEBE3" stroke="#5E8E76" stroke-width="1.2"/>
+<text x="417" y="390" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.5" fill="#4A5058">实线块：多流错峰优化</text>
+<line x1="622" y1="386" x2="646" y2="386" stroke="#A81C24" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-red)"/>
+<text x="652" y="390" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.5" fill="#4A5058">红线箭头：event 同步</text>
 </svg>

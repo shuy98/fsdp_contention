@@ -89,6 +89,14 @@ class LayerHeader:
 
 
 @dataclass
+class GhostFrame:
+    lane: int
+    x: float
+    w: float
+    label: str = ""
+
+
+@dataclass
 class Panel:
     title: str
     lanes: list[str]
@@ -98,6 +106,7 @@ class Panel:
     savings: list[SavingsBand] = field(default_factory=list)
     shifts: list[ShiftArrow] = field(default_factory=list)
     events: list[EventArrow] = field(default_factory=list)
+    ghost_frames: list[GhostFrame] = field(default_factory=list)
     note: str = ""
 
 
@@ -229,6 +238,18 @@ class SvgBuilder:
             f'stroke="#D9D9D9" stroke-width="1.0"/>'
         )
 
+        # Ghost frames drawn under solid blocks (e.g. original unchunked envelope)
+        for gf in panel.ghost_frames:
+            gx = LANE_X0 + gf.x * LANE_W
+            gw = gf.w * LANE_W
+            gy = grid_y0 + gf.lane * lane_h + 1
+            gh = lane_h - 2
+            fill, stroke, _ = PALETTE["ghost"]
+            self.add(
+                f'<rect x="{gx:.1f}" y="{gy:.1f}" width="{gw:.1f}" height="{gh:.1f}" '
+                f'rx="3" fill="{fill}" stroke="{stroke}" stroke-width="1.25" stroke-dasharray="4,3" fill-opacity="0.65"/>'
+            )
+
         # Blocks
         for blk in panel.blocks:
             bx = LANE_X0 + blk.x * LANE_W
@@ -341,12 +362,13 @@ class SvgBuilder:
                 f'font-size="10.0" font-weight="700" fill="#A81C24">{escape(arr.label)}</text>'
             )
 
-    def legend_bar(self, y: int = 388) -> None:
-        items = [
-            ("ghost", "虚线框：原始默认调度", True),
-            ("efsdp", "实线块：多流错峰优化", False),
-            ("event", "红线箭头：event 同步", False),
-        ]
+    def legend_bar(self, y: int = 388, items: list[tuple[str, str, bool]] | None = None) -> None:
+        if items is None:
+            items = [
+                ("ghost", "虚线框：原始默认调度", True),
+                ("efsdp", "实线块：多流错峰优化", False),
+                ("event", "红线箭头：event 同步", False),
+            ]
         x = LANE_X0
         for kind, text, dashed in items:
             if kind == "event":
@@ -366,7 +388,7 @@ class SvgBuilder:
                 f'font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" '
                 f'font-size="11.5" fill="#4A5058">{escape(text)}</text>'
             )
-            x += 205
+            x += 235 if items and len(items) == 3 and kind != "event" else 210
 
     def render(self) -> str:
         return (
@@ -400,6 +422,7 @@ def write_svg(
     *,
     height: int = 390,
     show_legend: bool = False,
+    legend_items: list[tuple[str, str, bool]] | None = None,
 ) -> None:
     check_no_overlap(filename, panel)
     sb = SvgBuilder(height=height)
@@ -407,7 +430,7 @@ def write_svg(
     sb.header_chrome(title, badge, bullets)
     sb.draw_panel(panel, top_y=114, panel_h=250)
     if show_legend:
-        sb.legend_bar(y=386)
+        sb.legend_bar(y=386, items=legend_items)
     content = sb.render()
     ET.fromstring(content)
     out = OUT_DIR / filename
@@ -434,14 +457,14 @@ def build_all() -> None:
             Block(0, 0.148, 0.066, "compute", "O + SE"),
             Block(0, 0.217, 0.268, "compute", "MegaMoE_L", "无纯计算空窗"),
             Block(1, 0.010, 0.058, "dense", "L+1 Dense AG"),
-            Block(2, 0.072, 0.312, "efsdp", "L+1 eFSDP AG", "穿破 Attn 撞入 MegaMoE"),
+            Block(2, 0.072, 0.312, "efsdp", "L+1 eFSDP AG", "超出 Attn 窗撞上 MegaMoE"),
             Block(3, 0.217, 0.268, "ep", "MegaMoE_L 融合 EP", "核内持续占用互联带宽"),
             Block(0, 0.502, 0.046, "compute", "QKV"),
             Block(0, 0.551, 0.086, "compute", "Attn"),
             Block(0, 0.640, 0.066, "compute", "O + SE"),
             Block(0, 0.709, 0.268, "compute", "MegaMoE_{L+1}", "无纯计算空窗"),
             Block(1, 0.502, 0.058, "dense", "L+2 Dense AG"),
-            Block(2, 0.564, 0.312, "efsdp", "L+2 eFSDP AG", "穿破 Attn 撞入 MegaMoE"),
+            Block(2, 0.564, 0.312, "efsdp", "L+2 eFSDP AG", "超出 Attn 窗撞上 MegaMoE"),
             Block(3, 0.709, 0.268, "ep", "MegaMoE_{L+1} 融合 EP", "核内持续占用互联带宽"),
         ],
         overlaps=[
@@ -451,11 +474,11 @@ def build_all() -> None:
     )
     write_svg(
         "fig_megamoe_fwd_default.svg",
-        "前向默认调度：eFSDP prefetch 穿破短 Attention 窗，撞击 MegaMoE 算子",
+        "前向默认调度：eFSDP prefetch 超出短 Attention 窗口，撞击 MegaMoE 算子",
         "默认调度 · 前向",
         [
             "• 层入口立即发起下一层权重 prefetch，Dense FSDP 体积较小，通常在 Attention 前段即可完成。",
-            "• 大体积 eFSDP AllGather 紧随其后启动，稀疏 Attention 窗口较短，通信会穿窗直接撞上 MegaMoE。",
+            "• 大体积 eFSDP AllGather 紧随其后启动，稀疏 Attention 窗口较短，通信耗时超出窗口直接撞上 MegaMoE。",
         ],
         fwd_panel,
     )
@@ -486,7 +509,7 @@ def build_all() -> None:
             Block(0, 0.942, 0.043, "compute", "QKV 反向"),
             Block(1, 0.678, 0.042, "dense", "L-2 Dense AG"),
             Block(2, 0.498, 0.176, "efsdp", "L-2 eFSDP AG", "与 Dense RS 及 EP 并发"),
-            Block(2, 0.753, 0.228, "efsdp", "L-1 eFSDP RS", "大专家易拖尾至下层"),
+            Block(2, 0.753, 0.228, "efsdp", "L-1 eFSDP RS", "大专家易延续至下层"),
             Block(3, 0.498, 0.252, "ep", "MegaMoE_{L-1} 反向融合 EP"),
         ],
         overlaps=[
@@ -677,5 +700,138 @@ def build_all() -> None:
     )
 
 
+    # 6. Forward fine-grained chunking optimization comparison
+    fwd_chunk_panel = Panel(
+        title="前向稳态两层同刻度对比：虚线原始整包并发 vs 实线小包切分结果",
+        note="同刻度对比 · 压低 MegaMoE 重叠膨胀",
+        lanes=LANES,
+        headers=[
+            LayerHeader(0.010, 0.410, "Layer L 前向"),
+            LayerHeader(0.428, 0.410, "Layer L+1 前向", divider_left=True),
+            LayerHeader(0.846, 0.131, "净省耗时", divider_left=True),
+        ],
+        ghost_frames=[
+            GhostFrame(2, 0.070, 0.314),
+            GhostFrame(2, 0.488, 0.314),
+        ],
+        blocks=[
+            # Layer L
+            Block(0, 0.010, 0.046, "compute", "QKV"),
+            Block(0, 0.059, 0.086, "compute", "Attn"),
+            Block(0, 0.148, 0.066, "compute", "O + SE"),
+            Block(0, 0.217, 0.202, "compute", "MegaMoE_L", "小包并发 · 耗时明显回落"),
+            Block(1, 0.010, 0.058, "dense", "L+1 Dense AG"),
+            Block(2, 0.072, 0.050, "efsdp", "c1"),
+            Block(2, 0.126, 0.050, "efsdp", "c2"),
+            Block(2, 0.180, 0.050, "efsdp", "c3"),
+            Block(2, 0.234, 0.052, "efsdp", "c4"),
+            Block(2, 0.290, 0.052, "efsdp", "c5"),
+            Block(2, 0.346, 0.052, "efsdp", "c6"),
+            Block(3, 0.217, 0.202, "ep", "MegaMoE_L 融合 EP", "链路竞争大幅缓解"),
+            # Layer L+1
+            Block(0, 0.428, 0.046, "compute", "QKV"),
+            Block(0, 0.477, 0.086, "compute", "Attn"),
+            Block(0, 0.566, 0.066, "compute", "O + SE"),
+            Block(0, 0.635, 0.202, "compute", "MegaMoE_{L+1}", "小包并发 · 耗时明显回落"),
+            Block(1, 0.428, 0.058, "dense", "L+2 Dense AG"),
+            Block(2, 0.490, 0.050, "efsdp", "c1"),
+            Block(2, 0.544, 0.050, "efsdp", "c2"),
+            Block(2, 0.598, 0.050, "efsdp", "c3"),
+            Block(2, 0.652, 0.052, "efsdp", "c4"),
+            Block(2, 0.708, 0.052, "efsdp", "c5"),
+            Block(2, 0.764, 0.052, "efsdp", "c6"),
+            Block(3, 0.635, 0.202, "ep", "MegaMoE_{L+1} 融合 EP", "链路竞争大幅缓解"),
+        ],
+        savings=[SavingsBand(0.846, 0.131, "净省并发膨胀耗时")],
+    )
+    write_svg(
+        "fig_megamoe_fwd_chunking_opt.svg",
+        "前向细粒度切分优化对比：FSDP 拆分为多 chunk 小包，压低 MegaMoE 耗时膨胀",
+        "细粒度切分 · 前向",
+        [
+            "• 虚线外框为原始整包 eFSDP AllGather 位置，实线小块为切分后的多 chunk 通信，避免持续占满互联链路。",
+            "• 前向重叠无法完全靠错峰避开，小包切分让 MegaMoE 及时抢到带宽，显著缩短两层总耗时。",
+        ],
+        fwd_chunk_panel,
+        height=410,
+        show_legend=True,
+        legend_items=[
+            ("ghost", "虚线外框：原始整包大通信", True),
+            ("efsdp", "实线小块：切分后多 chunk 小包", False),
+            ("savings", "绿色区域：节省的并发耗时", False),
+        ],
+    )
+
+
+def write_dual_plane_arch_svg() -> None:
+    sb = SvgBuilder(width=W, height=430)
+    sb.add(
+        "<defs>"
+        '<marker id="arrow-green" viewBox="0 0 10 10" refX="7" refY="5" '
+        'markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">'
+        '<path d="M 0 1 L 8 5 L 0 9 z" fill="#4D8B68"/></marker>'
+        "</defs>"
+    )
+    sb.header_chrome(
+        "950DT 超节点 SO / SU 双平面物理隔离与调度协同架构",
+        "SO / SU 双平面",
+        [
+            "• 将时延敏感的 MegaMoE EP 收敛在单超节点 SU 平面内，大体积 eFSDP 推向跨超节点 SO 平面，物理隔离两类主流量。",
+            "• 平面感知自动分类：纯 SO 平面通信全速提前掩盖，共享 SU 平面通信叠加多流错峰与小包切分。",
+        ],
+    )
+    font = 'font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif"'
+
+    def draw_superpod(x0: int, title: str) -> None:
+        w = 404
+        sb.add(f'<rect x="{x0}" y="116" width="{w}" height="202" rx="6" fill="#F7F9FC" stroke="#7B93AC" stroke-width="1.5"/>')
+        sb.add(f'<text x="{x0 + 18}" y="142" {font} font-size="14" font-weight="700" fill="#1F3A56">{escape(title)}</text>')
+        sb.add(f'<text x="{x0 + w - 18}" y="142" text-anchor="end" {font} font-size="11.5" font-weight="600" fill="#5B6B7C">超节点内高速 UB 互联</text>')
+        sb.add(f'<line x1="{x0 + 16}" y1="152" x2="{x0 + w - 16}" y2="152" stroke="#D2DCE6" stroke-width="1.0"/>')
+        # MegaMoE EP block
+        sb.add(f'<rect x="{x0 + 18}" y="166" width="{w - 36}" height="48" rx="4" fill="#F6ECD8" stroke="#B88D48" stroke-width="1.3"/>')
+        sb.add(f'<text x="{x0 + w / 2:.1f}" y="187" text-anchor="middle" {font} font-size="13" font-weight="700" fill="#6B4D17">MegaMoE EP</text>')
+        sb.add(f'<text x="{x0 + w / 2:.1f}" y="204" text-anchor="middle" {font} font-size="11" fill="#6B4D17">收敛在单超节点 UB 内 · 低时延独享</text>')
+        # Dense FSDP / layered eFSDP block
+        sb.add(f'<rect x="{x0 + 18}" y="224" width="{w - 36}" height="46" rx="4" fill="#EBEEF0" stroke="#8E99A2" stroke-width="1.3"/>')
+        sb.add(f'<text x="{x0 + w / 2:.1f}" y="244" text-anchor="middle" {font} font-size="12.5" font-weight="700" fill="#2D3640">Dense FSDP / 分层 eFSDP</text>')
+        sb.add(f'<text x="{x0 + w / 2:.1f}" y="261" text-anchor="middle" {font} font-size="11" fill="#4A545E">与 MegaMoE 共享 SU 链路</text>')
+        # Shared SU mitigation bar
+        sb.add(f'<rect x="{x0 + 18}" y="280" width="{w - 36}" height="26" rx="4" fill="#FBF2F2" stroke="#CFA0A2" stroke-width="1.15" stroke-dasharray="4,3"/>')
+        sb.add(f'<text x="{x0 + w / 2:.1f}" y="297" text-anchor="middle" {font} font-size="11" font-weight="600" fill="#A81C24">启用多流错峰 + 小包切分</text>')
+
+    draw_superpod(36, "SuperPoD 0 · SU 平面")
+    draw_superpod(840, "SuperPoD 1 · SU 平面")
+
+    # Center SO plane bridge
+    sb.add('<line x1="444" y1="217" x2="494" y2="217" stroke="#4D8B68" stroke-width="2.2" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>')
+    sb.add('<line x1="786" y1="217" x2="836" y2="217" stroke="#4D8B68" stroke-width="2.2" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>')
+    sb.add('<rect x="498" y="150" width="284" height="134" rx="6" fill="#DCEBE3" stroke="#5E8E76" stroke-width="1.5"/>')
+    sb.add(f'<text x="640" y="182" text-anchor="middle" {font} font-size="14" font-weight="700" fill="#1D4934">SO 平面 · RoCE / UBoE</text>')
+    sb.add('<line x1="520" y1="194" x2="760" y2="194" stroke="#9FC2AE" stroke-width="1.0"/>')
+    sb.add(f'<text x="640" y="218" text-anchor="middle" {font} font-size="12.5" font-weight="600" fill="#1D4934">跨超节点 eFSDP</text>')
+    sb.add(f'<text x="640" y="236" text-anchor="middle" {font} font-size="11.5" fill="#1D4934">AllGather / ReduceScatter</text>')
+    sb.add('<rect x="520" y="250" width="240" height="22" rx="11" fill="#4D8B68"/>')
+    sb.add(f'<text x="640" y="265" text-anchor="middle" {font} font-size="10.5" font-weight="700" fill="#FFFFFF">与 SU 物理隔离 · 自动放行全速掩盖</text>')
+
+    # Bottom 2 coordination cards
+    cards = [
+        (36, 596, "efsdp", "1. 纯 SO 平面自动放行", "跨超节点 eFSDP 与机内 SU 物理无冲突，关闭错峰与小包切分，最大化掩盖跨节点耗时"),
+        (648, 596, "ep", "2. 共享 SU 平面软件协同", "与 MegaMoE 共享机内 UB 的 FSDP 流量，反向与重计算走多流错峰，前向重叠段走小包切分"),
+    ]
+    for cx, cw, kind, ctitle, cdesc in cards:
+        fill, stroke, text_c = PALETTE[kind]
+        sb.add(f'<rect x="{cx}" y="338" width="{cw}" height="68" rx="5" fill="{fill}" stroke="{stroke}" stroke-width="1.25"/>')
+        sb.add(f'<text x="{cx + 16}" y="363" {font} font-size="12.5" font-weight="700" fill="{text_c}">{escape(ctitle)}</text>')
+        sb.add(f'<text x="{cx + 16}" y="386" {font} font-size="11" fill="{text_c}">{escape(cdesc)}</text>')
+
+    content = sb.render()
+    ET.fromstring(content)
+    out = OUT_DIR / "fig_megamoe_dual_plane_arch.svg"
+    out.write_text(content, encoding="utf-8")
+    print(f"WROTE {out} ({len(content.encode('utf-8'))} bytes)")
+
+
 if __name__ == "__main__":
     build_all()
+    write_dual_plane_arch_svg()
