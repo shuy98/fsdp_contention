@@ -32,32 +32,6 @@
 
 ---
 
-## 仓库目录结构
-
-```text
-fsdp_cp_contention/
-├── README.md                                                     # 仓库说明与快速开始
-├── MegaMoE与FSDP通信竞争分析与优化设计方案.md                      # 总体分析与优化设计方案
-├── 实验报告/
-│   └── 8卡950DT_MegaMoE与FSDP单算子并发及切分实测报告.md           # 8 卡 950DT 单算子并发与切分实测报告
-├── 单算子压测/
-│   ├── bench_fsdp_megamoe_contention.py                          # FSDP vs MegaMoE 单算子并发与切分压测脚本
-│   ├── run_round1_contention.sh                                  # Round 1：基线并发冲突一键启动脚本
-│   ├── run_round2_chunking.sh                                    # Round 2：小 buffer / chunk 切分对比启动脚本
-│   └── analyze_profiler.py                                       # Ascend Profiler 通信与 MegaMoE 内核解析脚本
-└── figures/
-    ├── gen_megamoe_contention_svgs.py                            # MegaMoE + FSDP 流水图与架构图生成脚本
-    ├── fig_megamoe_fwd_default.svg                               # 前向默认调度冲突流水图
-    ├── fig_megamoe_bwd_default.svg                               # 反向默认调度冲突流水图
-    ├── fig_megamoe_recomp_default.svg                            # 整层重计算默认调度冲突流水图
-    ├── fig_megamoe_bwd_stagger_opt.svg                           # 反向多流错峰优化对比图
-    ├── fig_megamoe_recomp_stagger_opt.svg                        # 整层重计算多流错峰优化对比图
-    ├── fig_megamoe_fwd_chunking_opt.svg                          # 前向细粒度切分优化对比图
-    └── fig_megamoe_dual_plane_arch.svg                           # SO / SU 双平面物理隔离架构图
-```
-
----
-
 ## 单算子压测快速运行
 
 在 8 卡昇腾 950DT 环境（激活 CANN 9.2.0 与 `torch_npu` 后）运行单算子压测：
