@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 390" width="1280" height="390">
+<defs><marker id="arrow-red" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 8 5 L 0 9 z" fill="#A81C24"/></marker><marker id="arrow-gray" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M 0 1 L 8 5 L 0 9 z" fill="#8C959F"/></marker></defs>
+<rect x="0" y="0" width="1280" height="390" fill="#FFFFFF"/>
+<text x="26" y="34" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="19.5" font-weight="700" fill="#1F2328">前向默认调度：eFSDP prefetch 穿破短 Attention 窗，撞击 MegaMoE 算子</text>
+<line x1="26" y1="48" x2="1254" y2="48" stroke="#D9D9D9" stroke-width="1.2"/>
+<rect x="1126" y="0" width="154" height="32" rx="0" fill="#A81C24"/>
+<text x="1203" y="21" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="13" font-weight="700" fill="#FFFFFF">默认调度 · 前向</text>
+<text x="28" y="66" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" fill="#3B4046">• 层入口立即发起下一层权重 prefetch，Dense FSDP 体积较小，通常在 Attention 前段即可完成。</text>
+<text x="28" y="84" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" fill="#3B4046">• 大体积 eFSDP AllGather 紧随其后启动，稀疏 Attention 窗口较短，通信会穿窗直接撞上 MegaMoE。</text>
+<text x="26" y="114" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="13.5" font-weight="700" fill="#1F2328">前向稳态两层默认并发时序</text>
+<text x="1252" y="114" text-anchor="end" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.5" font-weight="600" fill="#595959">同流串行预取 · 稀疏短计算窗</text>
+<text x="424.2" y="133" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="600" fill="#4A5058">Layer L 前向</text>
+<text x="965.5" y="133" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="600" fill="#4A5058">Layer L+1 前向</text>
+<line x1="704.2" y1="129.0" x2="704.2" y2="359.0" stroke="#C8CDD4" stroke-width="1.2" stroke-dasharray="4,3"/>
+<rect x="390.7" y="251.0" width="183.7" height="107.0" rx="3" fill="#FBF2F2" stroke="#CFA0A2" stroke-width="1.2" stroke-dasharray="4,3" fill-opacity="0.90"/>
+<rect x="931.9" y="251.0" width="183.7" height="107.0" rx="3" fill="#FBF2F2" stroke="#CFA0A2" stroke-width="1.2" stroke-dasharray="4,3" fill-opacity="0.90"/>
+<line x1="152" y1="141.0" x2="1252" y2="141.0" stroke="#595959" stroke-width="1.4"/>
+<text x="142" y="172.2" text-anchor="end" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="600" fill="#2D333B">compute</text>
+<line x1="152" y1="195.5" x2="1252" y2="195.5" stroke="#D9D9D9" stroke-width="1.0"/>
+<text x="142" y="226.8" text-anchor="end" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="600" fill="#2D333B">Dense FSDP</text>
+<line x1="152" y1="250.0" x2="1252" y2="250.0" stroke="#D9D9D9" stroke-width="1.0"/>
+<text x="142" y="281.2" text-anchor="end" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="600" fill="#2D333B">eFSDP</text>
+<line x1="152" y1="304.5" x2="1252" y2="304.5" stroke="#D9D9D9" stroke-width="1.0"/>
+<text x="142" y="335.8" text-anchor="end" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="600" fill="#2D333B">MegaMoE EP</text>
+<line x1="152" y1="359.0" x2="1252" y2="359.0" stroke="#D9D9D9" stroke-width="1.0"/>
+<rect x="163.0" y="145.0" width="50.6" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="188.3" y="172.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">QKV</text>
+<rect x="216.9" y="145.0" width="94.6" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="264.2" y="172.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">Attn</text>
+<rect x="314.8" y="145.0" width="72.6" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="351.1" y="172.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">O + SE</text>
+<rect x="390.7" y="145.0" width="294.8" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="538.1" y="167.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">MegaMoE_L</text>
+<text x="538.1" y="179.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" fill="#1F3A56">无纯计算空窗</text>
+<rect x="163.0" y="199.5" width="63.8" height="46.5" rx="3" fill="#EBEEF0" stroke="#8E99A2" stroke-width="1.25"/>
+<text x="194.9" y="226.8" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="8.5" font-weight="600" fill="#2D3640">L+1 Dense AG</text>
+<rect x="231.2" y="254.0" width="343.2" height="46.5" rx="3" fill="#DCEBE3" stroke="#5E8E76" stroke-width="1.25"/>
+<text x="402.8" y="276.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1D4934">L+1 eFSDP AG</text>
+<text x="402.8" y="288.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" fill="#1D4934">穿破 Attn 撞入 MegaMoE</text>
+<rect x="390.7" y="308.5" width="294.8" height="46.5" rx="3" fill="#F6ECD8" stroke="#B88D48" stroke-width="1.25"/>
+<text x="538.1" y="330.8" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#6B4D17">MegaMoE_L 融合 EP</text>
+<text x="538.1" y="342.8" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" fill="#6B4D17">核内持续占用互联带宽</text>
+<rect x="704.2" y="145.0" width="50.6" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="729.5" y="172.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">QKV</text>
+<rect x="758.1" y="145.0" width="94.6" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="805.4" y="172.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">Attn</text>
+<rect x="856.0" y="145.0" width="72.6" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="892.3" y="172.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">O + SE</text>
+<rect x="931.9" y="145.0" width="294.8" height="46.5" rx="3" fill="#DCE6F0" stroke="#6D8AA8" stroke-width="1.25"/>
+<text x="1079.3" y="167.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1F3A56">MegaMoE_{L+1}</text>
+<text x="1079.3" y="179.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" fill="#1F3A56">无纯计算空窗</text>
+<rect x="704.2" y="199.5" width="63.8" height="46.5" rx="3" fill="#EBEEF0" stroke="#8E99A2" stroke-width="1.25"/>
+<text x="736.1" y="226.8" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="8.5" font-weight="600" fill="#2D3640">L+2 Dense AG</text>
+<rect x="772.4" y="254.0" width="343.2" height="46.5" rx="3" fill="#DCEBE3" stroke="#5E8E76" stroke-width="1.25"/>
+<text x="944.0" y="276.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#1D4934">L+2 eFSDP AG</text>
+<text x="944.0" y="288.2" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" fill="#1D4934">穿破 Attn 撞入 MegaMoE</text>
+<rect x="931.9" y="308.5" width="294.8" height="46.5" rx="3" fill="#F6ECD8" stroke="#B88D48" stroke-width="1.25"/>
+<text x="1079.3" y="330.8" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="11.0" font-weight="600" fill="#6B4D17">MegaMoE_{L+1} 融合 EP</text>
+<text x="1079.3" y="342.8" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.0" fill="#6B4D17">核内持续占用互联带宽</text>
+<rect x="414.5" y="350.0" width="136.0" height="16" rx="8" fill="#A81C24"/>
+<text x="482.6" y="361.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">eFSDP AG 撞 MegaMoE_L</text>
+<rect x="944.0" y="350.0" width="159.5" height="16" rx="8" fill="#A81C24"/>
+<text x="1023.8" y="361.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="10.5" font-weight="700" fill="#FFFFFF">eFSDP AG 撞 MegaMoE_{L+1}</text>
+</svg>
