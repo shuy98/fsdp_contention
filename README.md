@@ -1,25 +1,34 @@
-# 昇腾 950DT FSDP2 / CP / EP 通信竞争与错峰调度
+# 昇腾 950DT FSDP2 与 MegaMoE 通信竞争分析与优化
 
-本仓库用于整理 8 卡昇腾 950DT（96 GB HBM / 机内 FullMesh UB）环境下多维混合并行通信冲突复现、错峰调度架构设计、实测报告与单算子压测脚本。
-
----
-
-## 背景与核心目标
-
-- **多维并行共享链路劣化**：万亿至 20T 级稀疏 MoE 模型在长序列训练中需叠加 `Dense FSDP2 + eFSDP + EP + CP (Ulysses / KV-AllGather)` 并行。当背景权重同步（`AG` / `RS`）与计算关键路径上的 `CP` / `EP` 共享机内 UB 物理链路并发时，单算子压测已证实通信耗时膨胀 **`2.0×~2.4×`**，在端到端模型中甚至高达 **`1.7×~8.6×`**。
-- **核心工程挑战**：包括小规模 8 卡直连下的非正交拓扑与稀疏短计算窗还原、前反向多流交织冲突（`AG` / `RS` 跨域互抢）、异步流「Future Event 失效悖论」与显存红线约束，以及对异构层、激活重算与通算融合（`MegaMoE` 等）场景的通用适配。
-- **三阶段推进脉络**：① 单算子硬件带宽与 QoS 摸底压测（Round 1 / Round 2）→ ② 基于 `FSDPTurbo` 的双模型（`Qwen3-MoE` Ulysses CP + `DeepSeek-V4.1` 稀疏 KV-AG CP）基线冲突取证 → ③ 低侵入硬件 Event 门控错峰调度落地（M1→M6）。
+本仓库用于整理昇腾 950DT 环境下 **FSDP2 与 MegaMoE** 通信竞争分析、优化设计方案、单算子实测报告与压测脚本。
 
 ---
 
-## 核心文档与代码仓库导航
+## 范围变更说明
+
+- ~~`CP (Ulysses / KV-AllGather)` 通信竞争分析与错峰调度~~：结合超大规模稀疏 MoE 训练分析，**CP 通信不构成主要瓶颈、优化收益有限**，因此本仓库已全面切换为 **`FSDP2 + MegaMoE`** 通信竞争分析与优化主线，并清理了历史 CP 相关设计文档、实测报告、流水图与压测脚本。
+
+---
+
+## 背景与三条优化主线
+
+- **核心问题**：在万亿至 20T 级稀疏 MoE 训练中，MegaMoE 将 Token 分发、专家计算与结果汇聚深度融合，压缩了层内纯计算空窗；执行期间与 FSDP2 的 `AllGather`（`prefetch`）和 `ReduceScatter` 并发抢占机内互联带宽。大体积专家分片、短稀疏 Attention 窗口与整层重计算会进一步加剧并发冲突。
+- **8 卡模拟构造方案**：基于 `FSDPTurbo` 挂载 `MegaMoE`，采用 `DeepSeek-V4.1-Flash` 外推的 6 层裁剪版（`S1` 快速验证档 / `S2` 10T 主力档 / `S3` 20T 高压档），覆盖三组 8 卡并行拓扑：`FSDP=8 + EP=8`、`FSDP=8 + eFSDP=2 + EP=4`、`FSDP=8 + eFSDP=4 + EP=2`。
+- **三条优化主线**：
+  1. **多流错峰调度**（反向与整层重计算）：通过设备侧 `event` 延迟下发（不阻塞 CPU），延后 `ReduceScatter` 前先释放未切分权重，将可挪动的 `prefetch` 与 `ReduceScatter` 移入较宽的反向 Attention 窗内串行执行。
+  2. **细粒度切分与小包通信**（前向短 Attention 窗重叠段）：通过通信域小 `hccl_buffer_size` 或上层 `chunk` 拆分（不插入占用计算核的额外等待算子），降低无法避开的重叠段对 MegaMoE 的耗时放大。
+  3. **SO / SU 双平面隔离**（百卡至千卡超节点集群）：将时延敏感的 `MegaMoE EP` 收敛在 SU 平面，将大体积 `eFSDP` 切分轴优先放到跨超节点的 SO 平面，框架初始化时自动识别物理平面并放行纯 SO 流量。
+
+---
+
+## 核心文档导航
 
 | 类别 | 资源名称 | 内容说明 |
 | :--- | :--- | :--- |
-| **总体设计方案** | [8卡950DT_FSDP2模拟训练与冲突构造设计方案.md](8卡950DT_FSDP2模拟训练与冲突构造设计方案.md) | 背景挑战、8 卡全维强冲突拓扑、20T 缩放双模型设计、零 Host 阻塞错峰架构、全场景流水图与 M1→M6 演进规划 |
-| **基线实测报告** | [实验报告/8卡950DT_FSDP2通信冲突基线实测报告.md](实验报告/8卡950DT_FSDP2通信冲突基线实测报告.md) | Phase 1 `Qwen3-MoE`（`Exp 1~3`）与 Phase 1.5 `DeepSeek-V4.1-Flash`（`Exp D1~D4`）全量冲突基线与复现指令 |
-| **错峰实测报告** | [实验报告/8卡950DT_M1前向AG错峰实测报告.md](实验报告/8卡950DT_M1前向AG错峰实测报告.md) | Phase 2 首阶段（M1 错峰底座 + 前向 AG 错峰）8 卡实机对比数据、Loss/显存校验与复现指令 |
-| **框架与复现仓库** | [FSDPTurbo（fsdp_ep_cp_cc 分支）](https://gitcode.com/shuy98/FSDPTurbo/tree/fsdp_ep_cp_cc) | `comm_stagger` 错峰调度源码实现及 `examples/comm_contention_8p/` 下 8 卡端到端复现脚本与配置 |
+| **优化设计方案** | [MegaMoE与FSDP通信竞争分析与优化设计方案.md](MegaMoE与FSDP通信竞争分析与优化设计方案.md) | 问题背景、前/反向/重计算默认冲突分析、8 卡模拟构造方案及三条优化主线设计 |
+| **单算子实测报告** | [实验报告/8卡950DT_MegaMoE与FSDP单算子并发及切分实测报告.md](实验报告/8卡950DT_MegaMoE与FSDP单算子并发及切分实测报告.md) | 8 卡昇腾 950DT 上 `MegaMoE` 与 `FSDP` 单算子并发竞争、多拓扑对比与细粒度切分/小 `buffer` 实测结果 |
+| **8 卡端到端实测** | 待后续上卡补充 | 基于 `FSDPTurbo` 挂载 `MegaMoE` 的 8 卡端到端基线与优化验收报告（当前尚未上卡执行） |
+| **框架仓库** | [FSDPTurbo（fsdp_megamoe_cc 分支）](https://gitcode.com/shuy98/FSDPTurbo/tree/fsdp_megamoe_cc) | 挂载 `MegaMoE` 的模拟训练与优化框架 |
 
 ---
 
@@ -27,30 +36,42 @@
 
 ```text
 fsdp_cp_contention/
-├── 8卡950DT_FSDP2模拟训练与冲突构造设计方案.md   # 总体设计方案（含冲突构造与错峰架构设计）
+├── README.md                                                     # 仓库说明与快速开始
+├── MegaMoE与FSDP通信竞争分析与优化设计方案.md                      # 总体分析与优化设计方案
 ├── 实验报告/
-│   ├── 8卡950DT_FSDP2通信冲突基线实测报告.md     # 双模型（Ulysses & KV-AG）基线冲突实测报告
-│   └── 8卡950DT_M1前向AG错峰实测报告.md          # M1 前向 AG 错峰实机验收报告
+│   └── 8卡950DT_MegaMoE与FSDP单算子并发及切分实测报告.md           # 8 卡 950DT 单算子并发与切分实测报告
 ├── 单算子压测/
-│   ├── bench_fsdp_cp_contention.py               # Round 1：8 卡单算子通信并发冲突基准压测脚本
-│   ├── run_round1.sh                             # Round 1 一键启动脚本
-│   ├── bench_fsdp_cp_qos.py                      # Round 2：8 卡单算子流控 / QoS 摸底压测脚本
-│   └── run_round2_qos.sh                         # Round 2 一键启动脚本
-└── figures/                                      # 全场景冲突 vs 错峰对比流水图（SVG）
+│   ├── bench_fsdp_megamoe_contention.py                          # FSDP vs MegaMoE 单算子并发与切分压测脚本
+│   ├── run_round1_contention.sh                                  # Round 1：基线并发冲突一键启动脚本
+│   ├── run_round2_chunking.sh                                    # Round 2：小 buffer / chunk 切分对比启动脚本
+│   └── analyze_profiler.py                                       # Ascend Profiler 通信与 MegaMoE 内核解析脚本
+└── figures/
+    ├── gen_megamoe_contention_svgs.py                            # MegaMoE + FSDP 流水图与架构图生成脚本
+    ├── fig_megamoe_fwd_default.svg                               # 前向默认调度冲突流水图
+    ├── fig_megamoe_bwd_default.svg                               # 反向默认调度冲突流水图
+    ├── fig_megamoe_recomp_default.svg                            # 整层重计算默认调度冲突流水图
+    ├── fig_megamoe_bwd_stagger_opt.svg                           # 反向多流错峰优化对比图
+    ├── fig_megamoe_recomp_stagger_opt.svg                        # 整层重计算多流错峰优化对比图
+    ├── fig_megamoe_fwd_chunking_opt.svg                          # 前向细粒度切分优化对比图
+    └── fig_megamoe_dual_plane_arch.svg                           # SO / SU 双平面物理隔离架构图
 ```
 
 ---
 
 ## 单算子压测快速运行
 
-> 双模型全链路基线与 M1 错峰实机的复现脚本及执行命令位于 `FSDPTurbo/examples/comm_contention_8p/`，具体指令见对应[基线实测报告](实验报告/8卡950DT_FSDP2通信冲突基线实测报告.md#5-复现脚本与执行指令)与[M1 实测报告](实验报告/8卡950DT_M1前向AG错峰实测报告.md#5-复现脚本与执行指令)。
-
-在 8 卡昇腾 950DT 环境（激活 CANN 与 `torch_npu` 后）运行单算子压测：
+在 8 卡昇腾 950DT 环境（激活 CANN 9.2.0 与 `torch_npu` 后）运行单算子压测：
 
 ```bash
-# 1. Round 1：单算子通信并发冲突验证（Serial vs Overlap）
-bash 单算子压测/run_round1.sh
+# 1. Round 1：8 卡 FSDP vs MegaMoE 基线并发冲突压测（默认 fsdp8_ep8）
+bash 单算子压测/run_round1_contention.sh
 
-# 2. Round 2：单算子流控 / QoS 验证
-bash 单算子压测/run_round2_qos.sh
+# 1b. Round 1 扩展：8 卡多拓扑对比
+bash 单算子压测/run_round1_contention.sh --topologies fsdp8_ep8,fsdp8_ep4,fsdp8_ep2,efsdp2_ep4,efsdp4_ep2
+
+# 2. Round 2：8 卡细粒度切分与小 hccl_buffer_size 对比压测
+bash 单算子压测/run_round2_chunking.sh
+
+# 3. 解析 Ascend Profiler 输出（需配合 --enable-profiler 使用）
+python3 单算子压测/analyze_profiler.py <results_dir>/profiler <results_dir>
 ```
